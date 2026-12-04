@@ -8,6 +8,7 @@ import { DEFAULT_ROLES } from "../lib/defaultRoles.js";
 
 import { bachsConfigured } from "../lib/bachs.js";
 import { subscriptionFeatures, subscriptionPlans } from "../lib/subscription-plans.js";
+import { bookingPrintSchema, printLogoUrl, readPrintSettings, reportPrintSchema, salesPrintSchema } from "../lib/print-settings.js";
 
 const locationCardSelect = {
   id: true, name: true, address: true, city: true, state: true, timezone: true, phone: true, email: true,
@@ -26,6 +27,19 @@ const receiptSettingsSchema = z.object({
   receiptTitle: z.string().trim().max(100),
   receiptFooter: z.string().trim().max(255),
 }).strict();
+const printDocument = z.enum(["booking", "sales", "reports"]);
+const printSettingsSelect = {
+  ...receiptSettingsSelect, bookingPrintSettings: true, salesPrintSettings: true, reportPrintSettings: true,
+} as const;
+
+function printSettingsFor(document: z.infer<typeof printDocument>, location: Prisma.LocationGetPayload<{ select: typeof printSettingsSelect }>) {
+  if (document === "booking") return {
+    receiptTitle: location.receiptTitle, receiptFooter: location.receiptFooter,
+    preferences: readPrintSettings(bookingPrintSchema, location.bookingPrintSettings),
+  };
+  if (document === "sales") return { preferences: readPrintSettings(salesPrintSchema, location.salesPrintSettings) };
+  return { preferences: readPrintSettings(reportPrintSchema, location.reportPrintSettings) };
+}
 
 async function removeLocationLogo(key: string) {
   try {
@@ -110,6 +124,56 @@ export function workspaceHandlers(db: PrismaClient) {
         select: receiptSettingsSelect,
       });
       res.json({ data });
+    }),
+    getPrintSettings: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      assert(req.user?.isOwner || req.locationAdmin, 403, "Hotel admin access is required");
+      const expectedLocation = req.get("X-Location-Id");
+      assert(!expectedLocation || expectedLocation === locationId, 409, "The selected hotel changed. Reload to view its settings.");
+      const document = printDocument.parse(req.params.document);
+      const location = await db.location.findFirst({
+        where: { id: locationId, businessId, isDeleted: false, isActive: true }, select: printSettingsSelect,
+      });
+      assert(location, 404, "Hotel not found");
+      res.json({ data: printSettingsFor(document, location) });
+    }),
+    updatePrintSettings: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      assert(req.user?.isOwner || req.locationAdmin, 403, "Hotel admin access is required");
+      const document = printDocument.parse(req.params.document);
+      let data: Prisma.LocationUpdateInput;
+      if (document === "booking") {
+        const input = receiptSettingsSchema.extend({ preferences: bookingPrintSchema }).parse(req.body);
+        data = { receiptTitle: input.receiptTitle || null, receiptFooter: input.receiptFooter || null, bookingPrintSettings: input.preferences };
+      } else if (document === "sales") {
+        const { preferences } = z.strictObject({ preferences: salesPrintSchema }).parse(req.body);
+        data = { salesPrintSettings: preferences };
+      } else {
+        const { preferences } = z.strictObject({ preferences: reportPrintSchema }).parse(req.body);
+        data = { reportPrintSettings: preferences };
+      }
+      const location = await db.location.update({
+        where: { id: locationId, businessId, isDeleted: false, isActive: true }, data, select: printSettingsSelect,
+      });
+      res.json({ data: printSettingsFor(document, location) });
+    }),
+    getReportBranding: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      const reportPermissions = ["reports:view:bookings", "reports:view:payments", "reports:view:occupancy", "sales:pos"];
+      assert(req.user?.isOwner || req.locationAdmin || reportPermissions.some((permission) => req.permissions?.includes(permission)), 403, "Report access is required");
+      const expectedLocation = req.get("X-Location-Id");
+      assert(!expectedLocation || expectedLocation === locationId, 409, "The selected hotel changed. Reload the report before printing.");
+      const location = await db.location.findFirst({
+        where: { id: locationId, businessId, isDeleted: false, isActive: true },
+        select: { name: true, address: true, city: true, state: true, logo: true, reportPrintSettings: true },
+      });
+      assert(location, 404, "Hotel not found");
+      const preferences = readPrintSettings(reportPrintSchema, location.reportPrintSettings);
+      res.json({
+        name: location.name,
+        logo: preferences.showLogo ? printLogoUrl(location.logo) : null,
+        address: preferences.showAddress ? [location.address, location.city, location.state].filter(Boolean).join(", ") : null,
+      });
     }),
     listLocations: wrap(async (req, res) => {
       assert(req.user?.businessId, 403, "Business access is required");

@@ -153,6 +153,9 @@ model Location {
   activeSessions Session[]
   receiptTitle String? @db.VarChar(100)
   receiptFooter String? @db.VarChar(255)
+  bookingPrintSettings Json?
+  salesPrintSettings Json?
+  reportPrintSettings Json?
   defaultCheckoutTime String @default("12:00") //12:00PM
   defaultCheckinTime  String @default("12:00") //12:00PM 
 

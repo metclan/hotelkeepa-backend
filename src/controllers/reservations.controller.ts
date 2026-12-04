@@ -1,5 +1,3 @@
-import { readFileSync } from "fs";
-import { join } from "path";
 import { z } from "zod";
 import { Request, Response } from "express";
 import { Prisma, PrismaClient } from "../generated/prisma/client.js";
@@ -8,37 +6,10 @@ import { hotelDayRange } from "../utils/hotel-day-range.js";
 import { sendTelegramError } from "../utils/telegram.js";
 import { generatesIds } from "../utils/generateIds.js";
 import { formatPaymentMethod } from "../utils/payment-format.js";
+import { renderPrintInvoice } from "../lib/print-invoice.js";
+import { bookingPrintSchema, readPrintSettings } from "../lib/print-settings.js";
+
 const prisma = new PrismaClient();
-const bookingReceiptTemplate = readFileSync(
-  join(process.cwd(), "src/templates/booking.receipt.pos.hbs"),
-  "utf8",
-);
-
-const escapeHtml = (value: unknown) =>
-  String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-
-const renderBookingReceipt = (
-  template: string,
-  data: Record<string, unknown>,
-) =>
-  template
-    .replace(
-      /{{#each rooms}}([\s\S]*?){{\/each}}/g,
-      (_match, roomTemplate: string) =>
-        ((data.rooms as Record<string, unknown>[] | undefined) ?? [])
-          .map((room) =>
-            roomTemplate.replace(/{{\s*([\w.]+)\s*}}/g, (_roomMatch, key) =>
-              escapeHtml(room[key]),
-            ),
-          )
-          .join(""),
-    )
-    .replace(/{{\s*([\w.]+)\s*}}/g, (_match, key) => escapeHtml(data[key]));
 
 const formatCurrency = (value: unknown, currency: string) =>
   new Intl.NumberFormat("en-NG", {
@@ -46,10 +17,11 @@ const formatCurrency = (value: unknown, currency: string) =>
     currency,
   }).format(Number(value ?? 0));
 
-const formatReceiptDate = (value: Date) =>
+const formatReceiptDate = (value: Date, timeZone: string) =>
   new Intl.DateTimeFormat("en-NG", {
     dateStyle: "medium",
     timeStyle: "short",
+    timeZone,
   }).format(value);
 
 const getNumberOfNights = (arrivalDate: Date, departureDate: Date) => {
@@ -125,7 +97,8 @@ const reservationPaginationSchema = z.object({
     .transform((val) => (val ? parseInt(val) : 1)),
   search: z.string().trim().optional(),
   status: z.enum(ReservationRoomStatus).optional(),
-  paymentStatus: z.enum(PaymentStatus).optional(),
+  paymentStatus: z.union([z.enum(PaymentStatus), z.literal("outstanding")]).optional(),
+  arrival: z.literal("today").optional(),
   checkout: z.literal("today").optional(),
 });
 export const createBooking = async (req: Request, res: Response) => {
@@ -327,22 +300,23 @@ export const fetchReservations = async (req: Request, res: Response) => {
       return;
     }
 
-    const { search, limit, page, status, paymentStatus, checkout } = parsed.data;
+    const { search, limit, page, status, paymentStatus, arrival, checkout } = parsed.data;
     const skip = (page - 1) * limit;
     const lineStatus = checkout === "today" ? ReservationRoomStatus.checked_in : status;
     const where: Prisma.ReservationWhereInput = {
       locationId: user.locationId,
-      paymentStatus,
+      paymentStatus: paymentStatus === "outstanding" ? { in: [PaymentStatus.due, PaymentStatus.partially_paid] } : paymentStatus,
       ...(lineStatus && { reservationLines: { some: { status: lineStatus } } }),
     };
 
-    if (checkout === "today") {
+    if (arrival || checkout) {
       const hotel = await prisma.location.findUnique({
         where: { id: user.locationId },
         select: { timezone: true },
       });
       const { start, end } = hotelDayRange(new Date(), hotel?.timezone ?? "Africa/Lagos");
-      where.departureDate = { gte: start, lt: end };
+      if (arrival) where.arrivalDate = { gte: start, lt: end };
+      if (checkout) where.departureDate = { gte: start, lt: end };
     }
 
     if (search) {
@@ -366,7 +340,7 @@ export const fetchReservations = async (req: Request, res: Response) => {
       customer: { select: { id: true, firstName: true, lastName: true, phone: true } },
     } satisfies Prisma.ReservationSelect;
     const query = {
-      orderBy: [checkout ? { departureDate: "asc" } : { reservationDate: "desc" }, { id: "asc" }],
+      orderBy: [checkout ? { departureDate: "asc" } : arrival ? { arrivalDate: "asc" } : { reservationDate: "desc" }, { id: "asc" }],
       skip,
       take: limit,
       where,
@@ -879,11 +853,13 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
             },
           },
           select: {
-            paymentDate: true,
-            amount: true,
+            direction: true,
+            allocations: {
+              where: { transactionType: "reservation", transactionId: String(reservationId) },
+              select: { amountApplied: true },
+            },
             paymentMethods: {
               select: {
-                amount: true,
                 customLabels: {
                   select: {
                     label: true,
@@ -933,7 +909,12 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
           select: {
             name: true,
             address: true,
+            city: true,
+            state: true,
             phone: true,
+            logo: true,
+            timezone: true,
+            bookingPrintSettings: true,
             receiptTitle: true,
             receiptFooter: true,
             business: { select: { currency: { select: { code: true } } } },
@@ -948,55 +929,45 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
       reservationInformation.arrivalDate,
       reservationInformation.departureDate,
     );
-    const totalAmountPaid = paymentInformation.reduce(
-      (init, sub) => init + Number(sub.amount),
-      0,
-    );
-    const paymentMethods = [
-      ...new Set(
-        paymentInformation.flatMap((payment) =>
-          payment.paymentMethods.map(
-            (method) => method.customLabels?.label ?? "Unknown",
-          ),
-        ),
-      ),
-    ].join(", ");
-    const totalAmount = Number(reservationInformation.totalAmount);
-    const currency = locationInformation.business.currency?.code ?? "NGN";
-    const data = {
-      receiptTitle: locationInformation.receiptTitle ?? "BOOKING RECEIPT",
-      receiptFooter: locationInformation.receiptFooter ?? "THANK YOU",
-      companyName: locationInformation.name ?? "",
-      companyAddress: locationInformation.address ?? "",
-      companyPhone: locationInformation.phone ?? "",
-      bookedBy: reservationInformation.user.name ?? "",
-      bookingNumber: reservationInformation.bookingNumber ?? "",
-      bookingDate: formatReceiptDate(reservationInformation.reservationDate),
-      guestName: [
-        reservationInformation.customer.firstName,
-        reservationInformation.customer.lastName,
-      ]
-        .filter(Boolean)
-        .join(" "),
-      guestPhone: reservationInformation.customer.phone,
-      arrivalDate: formatReceiptDate(reservationInformation.arrivalDate),
-      departureDate: formatReceiptDate(reservationInformation.departureDate),
-      numberOfNights,
-      rooms: reservationInformation.reservationLines.map((line) => ({
-        roomNumber: line.room.roomNumber,
-        rate: formatCurrency(line.pricePerNight, currency),
-        amount: formatCurrency(Number(line.pricePerNight) * numberOfNights, currency),
-      })),
-      totalAmount: formatCurrency(totalAmount, currency),
-      amountPaid: formatCurrency(totalAmountPaid, currency),
-      balance: formatCurrency(totalAmount - totalAmountPaid, currency),
-      paymentMethod: paymentMethods || "N/A",
-    };
-    const receiptHtml = renderBookingReceipt(bookingReceiptTemplate, data);
-    res
-      .status(200)
-      .type("html")
-      .json({ receiptHtml: receiptHtml, printerType: "pos80mm" });
+    const paid = paymentInformation.reduce((sum, payment) => {
+      const applied = payment.allocations.reduce((amount, allocation) => amount.plus(allocation.amountApplied), new Prisma.Decimal(0));
+      return payment.direction === "ingoing" ? sum.plus(applied) : sum.minus(applied);
+    }, new Prisma.Decimal(0));
+    const paymentMethods = [...new Set(paymentInformation.flatMap((payment) =>
+      payment.paymentMethods.map((method) => method.customLabels?.label ?? "Unknown"),
+    ))].join(", ");
+    const { name, address, city, state, phone, logo, timezone, business, receiptTitle, receiptFooter } = locationInformation;
+    const settings = readPrintSettings(bookingPrintSchema, locationInformation.bookingPrintSettings);
+    const currency = (value: unknown) => formatCurrency(value, business.currency?.code ?? "NGN");
+    const date = (value: Date) => formatReceiptDate(value, timezone);
+    const { customer, reservationDate, arrivalDate, departureDate, reservationLines, totalAmount } = reservationInformation;
+    res.json(renderPrintInvoice({
+      title: receiptTitle ?? (settings.format === "a4" ? "BOOKING INVOICE" : "BOOKING RECEIPT"),
+      number: reservationInformation.bookingNumber ?? reservationInformation.id,
+      hotel: {
+        name,
+        address: settings.showAddress ? [address, city, state].filter(Boolean).join(", ") : "",
+        phone: settings.showPhone ? phone : null,
+        logo: settings.showLogo ? logo : null,
+      },
+      details: [
+        [["Booking date", date(reservationDate)], ["Booked by", settings.showStaff ? reservationInformation.user.name : null]],
+        [
+          ["Guest", settings.showGuest ? [customer.firstName, customer.lastName].filter(Boolean).join(" ") : null],
+          ["Guest phone", settings.showGuestPhone ? customer.phone : null],
+        ],
+        settings.showStay ? [["Arrival", date(arrivalDate)], ["Departure", date(departureDate)], ["Nights", numberOfNights]] : [],
+      ],
+      columns: settings.showRooms ? ["Room", "Nightly rate", "Amount"] : [],
+      lines: reservationLines.map((line) => [line.room.roomNumber, currency(line.pricePerNight), currency(line.pricePerNight.times(numberOfNights))]),
+      total: currency(totalAmount),
+      totals: settings.showPaymentDetails ? [
+        ["Paid", currency(paid)],
+        ["Balance due", currency(Prisma.Decimal.max(totalAmount.minus(paid), 0))],
+        ["Payment methods", paymentMethods],
+      ] : [],
+      footer: settings.showFooter ? receiptFooter ?? "THANK YOU" : undefined,
+    }, settings));
   } catch (error) {
     sendTelegramError(
       error instanceof Error ? error : new Error(String(error)),

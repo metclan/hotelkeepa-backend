@@ -5,6 +5,7 @@ import type { PrismaClient } from "../src/generated/prisma/client.js";
 import { canAccessLocation } from "../src/lib/workspace-policy.js";
 import { workspaceHandlers } from "../src/controllers/workspace.controller.js";
 import { createRequireAuth, requirePermission } from "../src/middleware/middleware.js";
+import { bookingPrintSchema, reportPrintSchema, salesPrintSchema } from "../src/lib/print-settings.js";
 
 const user = { id: "user-a", businessId: "business-a", locationId: "hotel-a", roleId: "role-a", isOwner: false, isActive: true, onboardingStage: 2 };
 const hotel = { id: "hotel-b", businessId: "business-a", isActive: true, isDeleted: false };
@@ -21,6 +22,66 @@ async function invoke(db: unknown, action: keyof ReturnType<typeof workspaceHand
   await workspaceHandlers(db as PrismaClient)[action](req, res as unknown as Response);
   return res;
 }
+
+test("hotel admins save booking, sales and report print preferences independently", async () => {
+  const location = {
+    receiptTitle: "Custom booking", receiptFooter: "Come again", bookingPrintSettings: null,
+    salesPrintSettings: null, reportPrintSettings: null,
+  };
+  const scope = { id: user.locationId, businessId: user.businessId, isDeleted: false, isActive: true };
+  const db = { location: {
+    findFirst: async ({ where }: { where: unknown }) => {
+      assert.deepEqual(where, scope);
+      return location;
+    },
+    update: async ({ where, data }: { where: unknown; data: unknown }) => {
+      assert.deepEqual(where, scope);
+      return Object.assign(location, data);
+    },
+  } };
+  const booking = { params: { document: "booking" }, locationAdmin: true };
+  const legacy = await invoke(db, "getPrintSettings", request(booking));
+  assert.deepEqual(legacy.body.data, {
+    receiptTitle: "Custom booking", receiptFooter: "Come again", preferences: bookingPrintSchema.parse({}),
+  });
+  assert.equal((await invoke(db, "getPrintSettings", request({ ...booking, locationAdmin: false }))).statusCode, 403);
+  assert.equal((await invoke(db, "getPrintSettings", request({ ...booking, get: () => "other-hotel" }))).statusCode, 409);
+
+  const bookingPreferences = bookingPrintSchema.parse({ format: "a4", font: "sans", showLogo: true, showGuestPhone: false });
+  assert.equal((await invoke(db, "updatePrintSettings", request({ ...booking, body: {
+    receiptTitle: "Booking invoice", receiptFooter: "", preferences: bookingPreferences,
+  } }))).statusCode, 200);
+  const sales = { params: { document: "sales" }, locationAdmin: true };
+  assert.equal((await invoke(db, "updatePrintSettings", request({ ...sales, body: { preferences: { format: "letter" } } }))).statusCode, 400);
+  const salesPreferences = salesPrintSchema.parse({ format: "pos", font: "sans", showAddress: false });
+  assert.equal((await invoke(db, "updatePrintSettings", request({ ...sales, body: { preferences: salesPreferences } }))).statusCode, 200);
+  const reportPreferences = reportPrintSchema.parse({ showLogo: true, showAddress: false });
+  assert.equal((await invoke(db, "updatePrintSettings", request({ locationAdmin: true, params: { document: "reports" }, body: {
+    preferences: reportPreferences,
+  } }))).statusCode, 200);
+  assert.deepEqual(location, {
+    receiptTitle: "Booking invoice", receiptFooter: null, bookingPrintSettings: bookingPreferences,
+    salesPrintSettings: salesPreferences, reportPrintSettings: reportPreferences,
+  });
+});
+
+test("report viewers receive only the selected hotel's enabled print branding", async () => {
+  const location = {
+    name: "Lake Hotel", address: "Main Road", city: "Ikeja", state: "Lagos",
+    logo: "https://assets.example.test/logo.png", reportPrintSettings: { showLogo: false, showAddress: true },
+  };
+  const db = { location: { findFirst: async () => location } };
+  assert.equal((await invoke(db, "getReportBranding", request())).statusCode, 403);
+  const viewer = { permissions: ["reports:view:bookings"] };
+  assert.equal((await invoke(db, "getReportBranding", request({ ...viewer, get: () => "other-hotel" }))).statusCode, 409);
+  assert.deepEqual((await invoke(db, "getReportBranding", request(viewer))).body, {
+    name: "Lake Hotel", logo: null, address: "Main Road, Ikeja, Lagos",
+  });
+  location.reportPrintSettings = { showLogo: true, showAddress: false };
+  assert.deepEqual((await invoke(db, "getReportBranding", request({ permissions: ["sales:pos"] }))).body, {
+    name: "Lake Hotel", logo: location.logo, address: null,
+  });
+});
 
 test("hotel access requires matching business and active location/membership, even for owners", () => {
   assert.equal(canAccessLocation(user, hotel, membership), true);

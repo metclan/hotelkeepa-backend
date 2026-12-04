@@ -1,16 +1,16 @@
 import { requireHotelSubscription } from "../../middleware/hotel-subscription.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { z } from "zod";
 import { Prisma, PrismaClient } from "../../generated/prisma/client.js";
 import { requirePermission } from "../../middleware/middleware.js";
 import { moveStock } from "../../lib/product-stock.js";
 
+import { renderPrintInvoice } from "../../lib/print-invoice.js";
+import { readPrintSettings, salesPrintSchema } from "../../lib/print-settings.js";
+
 const db = new PrismaClient();
 const router = Router();
-const receiptTemplate = readFileSync(join(process.cwd(), "src/templates/pos.receipt.pos.hbs"), "utf8");
 router.use(requirePermission("sales:pos"));
 class PosError extends Error {
   constructor(message: string, public status = 400) { super(message); }
@@ -37,14 +37,6 @@ function scope(req: Request, locationId: string) {
 }
 const departmentSelect = { id: true, name: true, managesTables: true, kitchenOrders: true } as const;
 const keyFor = (locationId: string, userId: string) => `${locationId}:${userId}`;
-const escapeHtml = (value: unknown) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
-function renderReceipt(data: Record<string, unknown>) {
-  let html = receiptTemplate.replace(/{{#each (items|payments)}}([\s\S]*?){{\/each}}/g, (_match, key: string, rowTemplate: string) => {
-    const rows = (data[key] as Record<string, unknown>[] | undefined) ?? [];
-    return rows.map(row => rowTemplate.replace(/{{\s*([\w.]+)\s*}}/g, (_placeholder, field: string) => escapeHtml(row[field]))).join("");
-  });
-  return html.replace(/{{\s*([\w.]+)\s*}}/g, (_placeholder, key: string) => escapeHtml(data[key]));
-}
 function formatPosCurrency(value: Prisma.Decimal | number | string, currencyCode: string) {
   return new Intl.NumberFormat("en-NG", { style: "currency", currency: currencyCode }).format(Number(value));
 }
@@ -195,24 +187,54 @@ router.get("/orders/:orderId/print", handle(async (req, res, locationId, userId)
   const currencyCode = location?.business.currency?.code ?? "NGN";
   const currency = (value: Prisma.Decimal | number | string) => formatPosCurrency(value, currencyCode);
   const items = Array.isArray(order.items) ? order.items as { name: string; quantity: number; price: string; lineTotal?: string }[] : [];
-  const paymentRows = payments.map(payment => ({ method: payment.paymentMethod.label, amountApplied: currency(payment.amountApplied) }));
-  if (!paymentRows.length && order.paymentMethodId) {
+  const settings = readPrintSettings(salesPrintSchema, location?.salesPrintSettings);
+  const isPos = settings.format === "pos";
+  const isPaid = order.status === "paid";
+  const paymentRows = payments.map((payment) => [payment.paymentMethod.label, currency(payment.amountApplied)] as const);
+  if (settings.showPaymentDetails && !paymentRows.length && isPaid && order.paymentMethodId) {
     const method = await db.customLabels.findUnique({ where: { id: order.paymentMethodId }, select: { label: true } });
-    paymentRows.push({ method: method?.label ?? "Payment", amountApplied: currency(order.total) });
+    paymentRows.push([method?.label ?? "Payment", currency(order.total)]);
   }
-  const paid = payments.reduce((sum, payment) => sum.plus(payment.amountApplied), new Prisma.Decimal(0));
+  const paid = payments.reduce((sum, payment) => sum.plus(payment.amountApplied), new Prisma.Decimal(isPaid && !payments.length ? order.total : 0));
   const tendered = payments.reduce((sum, payment) => sum.plus(payment.amountReceived), new Prisma.Decimal(0));
-  const receiptHtml = renderReceipt({
-    receiptTitle: order.status === "paid" ? "SALES RECEIPT" : "HELD RECEIPT",
-    receiptNumber: order.receiptNumber ?? `HELD-${order.id.slice(0, 8).toUpperCase()}`,
-    companyName: location?.name ?? "", companyAddress: [location?.address, location?.city, location?.state].filter(Boolean).join(", "), companyPhone: location?.phone ?? "",
-    receiptDate: new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: location?.timezone ?? "Africa/Lagos" }).format(order.createdAt),
-    cashier: cashier?.name ?? "", department: department.name, table: table?.name ?? "Counter sale", customer: order.customerName ?? "Walk-in customer",
-    items: items.map(item => ({ name: item.name, quantity: item.quantity, unitPrice: currency(item.price), lineTotal: currency(item.lineTotal ?? Number(item.price) * item.quantity) })),
-    payments: paymentRows, total: currency(order.total), amountTendered: currency(tendered), changeDue: currency(order.changeDue), balanceDue: currency(new Prisma.Decimal(order.total).minus(paid)),
-    footerMessage: order.status === "paid" ? "THANK YOU" : "HELD ORDER · NOT PAID",
-  });
-  res.status(200).json({ receiptHtml, printerType: "pos80mm" });
+  res.json(renderPrintInvoice({
+    title: isPaid ? (isPos ? "SALES RECEIPT" : "SALES INVOICE") : "HELD RECEIPT",
+    number: order.receiptNumber ?? `HELD-${order.id.slice(0, 8).toUpperCase()}`,
+    hotel: {
+      name: location?.name ?? "",
+      address: settings.showAddress ? [location?.address, location?.city, location?.state].filter(Boolean).join(", ") : "",
+      phone: settings.showPhone ? location?.phone : null,
+      logo: settings.showLogo ? location?.logo : null,
+    },
+    details: [
+      [
+        ["Date", new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: location?.timezone ?? "Africa/Lagos" }).format(order.createdAt)],
+        ["Served by", settings.showStaff ? cashier?.name : null],
+      ],
+      [
+        ["Department", settings.showDepartment ? department.name : null],
+        ["Table", settings.showTable ? table?.name ?? "Counter sale" : null],
+        ["Customer", settings.showCustomer ? order.customerName ?? "Walk-in customer" : null],
+      ],
+    ],
+    columns: settings.showItems ? (isPos ? ["Item", "Qty", "Amount"] : ["Item", "Qty", "Unit price", "Amount"]) : [],
+    lines: items.map((item) => {
+      const unitPrice = currency(item.price);
+      const amount = currency(item.lineTotal ?? Number(item.price) * item.quantity);
+      return isPos
+        ? [{ label: item.name, detail: `${unitPrice} each` }, item.quantity, amount]
+        : [item.name, item.quantity, unitPrice, amount];
+    }),
+    total: currency(order.total),
+    totals: settings.showPaymentDetails ? [
+      ...paymentRows,
+      ["Amount tendered", payments.length ? currency(tendered) : null],
+      ["Change returned", currency(order.changeDue)],
+      ["Balance due", currency(new Prisma.Decimal(order.total).minus(paid))],
+    ] : [],
+    notice: isPaid ? undefined : "HELD ORDER · NOT PAID",
+    footer: isPaid && settings.showFooter ? "THANK YOU" : undefined,
+  }, settings));
 }));
 
 router.delete("/orders/:orderId", handle(async (req, res, locationId, userId) => {

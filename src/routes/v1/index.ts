@@ -30,6 +30,8 @@ router.get("/settings/business", workspace.getBusinessDetails);
 router.patch("/settings/business", workspace.updateBusinessDetails);
 router.get("/settings/invoice", workspace.getReceiptSettings);
 router.patch("/settings/invoice", workspace.updateReceiptSettings);
+router.get("/settings/print/:document", workspace.getPrintSettings);
+router.put("/settings/print/:document", workspace.updatePrintSettings);
 router.use("/auth", authRouter);
 router.use("/room-types", roomTypeRouter);
 router.use("/rooms", roomRouter);
