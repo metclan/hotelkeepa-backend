@@ -1,7 +1,7 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
 import { PrismaClient } from "../generated/prisma/client.js";
-import { bachsConfigured, createBachsCheckout, getBachsCheckout, verifyBachsSignature } from "../lib/bachs.js";
+import { bachsConfigured, complimentaryCheckoutEvent, createBachsCheckout, getBachsCheckout, verifyBachsSignature } from "../lib/bachs.js";
 import { escapeHtml, sendEmail } from "../lib/email.service.js";
 import { subscriptionInvoice } from "../lib/subscription-invoice.js";
 import { subscriptionPlans } from "../lib/subscription-plans.js";
@@ -126,8 +126,10 @@ export async function bachsWebhook(req: Request, res: Response) {
       res.sendStatus(204);
       return;
     }
-    const result = await reconcileCheckout(order, checkout_id);
-    res.sendStatus(result === "confirmed" || result === "review" ? 204 : result === "mismatch" ? 400 : 503);
+    // The signed completion event can confirm a free checkout even when the charge lookup is empty.
+    const freeEvent = completed ? complimentaryCheckoutEvent.safeParse(event.data) : undefined;
+    const result = await reconcileCheckout(order, freeEvent?.success ? freeEvent.data : await getBachsCheckout(checkout_id));
+    res.sendStatus(result === "confirmed" || result === "complimentary" || result === "review" ? 204 : result === "mismatch" ? 400 : 503);
   } catch (error) {
     console.error("Bachs payment reconciliation failed", error instanceof Error ? error.name : "Unknown error");
     res.sendStatus(503);
@@ -143,9 +145,9 @@ function findCheckoutOrder(id: string) {
   });
 }
 
-async function reconcileCheckout(order: CheckoutOrder, checkout_id: string) {
-  const checkout = await getBachsCheckout(checkout_id);
-  if (checkout.checkout_id !== checkout_id || checkout.reference !== order.id || checkout.currency !== order.currency) return "mismatch";
+async function reconcileCheckout(order: CheckoutOrder, checkout: Awaited<ReturnType<typeof getBachsCheckout>>) {
+  const { checkout_id } = checkout;
+  if ((order.checkoutId && order.checkoutId !== checkout_id) || checkout.reference !== order.id || checkout.currency !== order.currency) return "mismatch";
   const fullPrice = order.amount * 100;
   const total = Math.round(Number(checkout.amount) * 100);
   const subtotal = checkout.subtotal != null ? Math.round(Number(checkout.subtotal) * 100) : fullPrice;
@@ -234,7 +236,8 @@ async function reconcileCheckout(order: CheckoutOrder, checkout_id: string) {
         : `<p>Your ${escapeHtml(plan.name)} annual subscription checkout was confirmed. Amount paid: ${escapeHtml(order.currency)} ${Number(checkout.amount).toLocaleString("en-US", { minimumFractionDigits: 2 })}.</p><p><a href="${escapeHtml(billingUrl.href)}">View your invoice and term dates</a></p>`,
     }).catch(() => console.error("Hotelkeepa subscription confirmation email failed"));
   }
-  return outcome === "recorded-review" ? "review" : outcome ?? "confirmed";
+  if (outcome === "recorded-review") return "review";
+  return complimentary && outcome !== "review" ? "complimentary" : outcome ?? "confirmed";
 }
 
 export async function confirmSubscriptionCheckout(req: Request, res: Response) {
@@ -260,7 +263,16 @@ export async function confirmSubscriptionCheckout(req: Request, res: Response) {
       return;
     }
     const order = attempt && await findCheckoutOrder(attempt.id);
-    const status = order?.checkoutId ? await reconcileCheckout(order, order.checkoutId) : "pending";
+    const recorded = order?.checkoutId && order.closedAt && await db.subscriptionPayment.findFirst({
+      where: {
+        locationId: user.locationId, businessId: user.businessId, providerReference: order.checkoutId,
+        provider: { in: ["bachs", "bachs-review"] },
+      },
+      select: { amount: true, provider: true },
+    });
+    const status = recorded
+      ? recorded.provider === "bachs-review" ? "review" : Number(recorded.amount) === 0 ? "complimentary" : "confirmed"
+      : order?.checkoutId ? await reconcileCheckout(order, await getBachsCheckout(order.checkoutId)) : "pending";
     if (status === "mismatch") {
       res.status(409).json({ message: "Bachs returned a different amount or currency for this checkout" });
       return;

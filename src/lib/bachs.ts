@@ -16,6 +16,13 @@ const retrievedCheckout = z.object({
   reference: z.string().nullable(),
 });
 
+export const complimentaryCheckoutEvent = retrievedCheckout.extend({
+  status: z.literal("completed"),
+  mode: z.literal("payment"),
+  payment_status: z.literal("no_payment_required"),
+  charge: z.null(),
+});
+
 export function bachsConfigured() {
   return /^(sk_sandbox_|sk_live_).+/.test(process.env.BACHS_API_KEY ?? "")
     && Boolean(process.env.BACHS_WEBHOOK_SECRET && process.env.FRONTEND_URL);
@@ -65,8 +72,10 @@ export async function createBachsCheckout(order: {
   return checkout;
 }
 
-export function getBachsCheckout(id: string) {
-  return bachsRequest(`/${encodeURIComponent(checkoutId.parse(id))}`, retrievedCheckout);
+export async function getBachsCheckout(id: string) {
+  const checkout = await bachsRequest(`/${encodeURIComponent(checkoutId.parse(id))}`, retrievedCheckout);
+  if (checkout.checkout_id !== id) throw new Error("Bachs returned a different checkout ID");
+  return checkout;
 }
 
 export function verifyBachsSignature(raw: Buffer, header: string, secret: string, now = Date.now()) {
