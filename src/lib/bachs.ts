@@ -3,11 +3,15 @@ import { z } from "zod";
 
 const checkoutId = z.string().startsWith("chk_").max(191);
 const createdCheckout = z.object({ checkout_id: checkoutId, checkout_url: z.string().url() });
+const checkoutAmount = z.string().regex(/^\d{1,10}(\.\d{1,2})?$/);
 const retrievedCheckout = z.object({
   checkout_id: checkoutId,
   status: z.string(),
   payment_status: z.string().nullable(),
-  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  amount: checkoutAmount,
+  subtotal: checkoutAmount.nullish(),
+  discount: z.object({ amount_off: checkoutAmount }).nullish(),
+  charge: z.object({}).nullish(),
   currency: z.string(),
   reference: z.string().nullable(),
 });
@@ -36,6 +40,7 @@ export async function createBachsCheckout(order: {
   id: string; amount: number; currency: string; email: string;
 }) {
   const returnUrl = new URL("/settings/subscription", process.env.FRONTEND_URL);
+  returnUrl.searchParams.set("reference", order.id);
   const cancelUrl = new URL(returnUrl);
   returnUrl.searchParams.set("payment", "returned");
   cancelUrl.searchParams.set("payment", "cancelled");
@@ -45,6 +50,7 @@ export async function createBachsCheckout(order: {
     body: JSON.stringify({
       reference: order.id,
       pricing: { currency: order.currency, amount: order.amount.toFixed(2) },
+      allow_promo_codes: true,
       customer: { email: order.email },
       billing_currency: order.currency,
       payment_method_types: order.currency === "USD" ? ["USD_CARD"] : ["NGN_CARD", "NGN_BANK_TRANSFER"],

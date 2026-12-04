@@ -386,7 +386,7 @@ model Subscription {
 model SubscriptionPayment {
   id String @id @default(uuid())
   subscriptionId    String
-  amount            Int
+  amount            Decimal @db.Decimal(12, 2)
   currency          String? @db.Char(3)
   paidAt            DateTime
   provider          String?

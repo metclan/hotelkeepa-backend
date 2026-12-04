@@ -139,10 +139,10 @@ export function workspaceHandlers(db: PrismaClient) {
             },
             subscriptionPayments: {
               where: { businessId }, take: 50, orderBy: { paidAt: "desc" },
-              select: { id: true, amount: true, currency: true, paidAt: true, status: true,
+              select: { id: true, amount: true, currency: true, paidAt: true, status: true, provider: true,
                 subscription: { select: { plan: { select: { name: true } } } } },
             },
-            subscriptionCheckouts: { where: { closedAt: null }, take: 1, select: { amount: true, currency: true } },
+            subscriptionCheckouts: { where: { closedAt: null }, orderBy: { createdAt: "desc" }, take: 1, select: { id: true, amount: true, currency: true } },
             _count: { select: {
               rooms: true,
               userAccess: { where: { isActive: true, user: { isOwner: false, isActive: true } } },
@@ -174,7 +174,7 @@ export function workspaceHandlers(db: PrismaClient) {
         subscription,
         trialEndsAt: hotel.trialEndsAt ?? null,
         nextSubscription: hotel.subscriptions?.[0] ?? null,
-        payments: hotel.subscriptionPayments ?? [],
+        payments: hotel.subscriptionPayments?.map((payment) => ({ ...payment, amount: Number(payment.amount) })) ?? [],
         checkoutAvailable: bachsConfigured(),
         pendingCheckout: hotel.subscriptionCheckouts?.[0] ?? null,
       });

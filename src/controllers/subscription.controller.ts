@@ -8,11 +8,11 @@ import { subscriptionPlans } from "../lib/subscription-plans.js";
 
 const db = new PrismaClient();
 const checkoutInput = z.object({ currency: z.enum(["NGN", "USD"]), planId: z.string().optional() });
-const successEvent = z.object({
+const checkoutEvent = z.object({
   data: z.object({
     reference: z.uuid(),
     checkout_id: z.string(),
-    status: z.literal("SUCCEEDED"),
+    status: z.string(),
   }),
 });
 
@@ -33,27 +33,32 @@ export async function startSubscriptionCheckout(req: Request, res: Response) {
   const { businessId, locationId, email } = req.user;
   try {
     const order = await db.$transaction(async (tx) => {
-      // Lock the hotel before choosing or creating a checkout.
+      // Serialize checkout eligibility with payment reconciliation for this hotel.
       const locked = await tx.location.updateMany({
         where: { id: locationId, businessId, isActive: true, isDeleted: false },
         data: { updatedAt: new Date() },
       });
       if (!locked.count) return { message: "The selected hotel is unavailable" };
-      const now = new Date();
-      const active = await tx.subscription.findFirst({
-        where: { locationId, businessId, OR: [{ endDate: null }, { endDate: { gt: now } }] },
-        orderBy: { startDate: "desc" },
-        select: { startDate: true, endDate: true },
-      });
-      if (active && (!active.endDate || active.startDate > now || active.endDate.getTime() - now.getTime() > 30 * 86_400_000)) {
-        return { message: "Annual renewal opens 30 days before the current term ends" };
-      }
-      const pending = await tx.subscriptionCheckout.findFirst({ where: { locationId, closedAt: null } });
-      if (pending) return pending;
       const rooms = await tx.room.count({ where: { locationId } });
       const plan = subscriptionPlans.find((candidate) =>
         rooms <= candidate.maxRooms && (!input.data.planId || candidate.id === input.data.planId));
       if (!plan) return { message: "No listed plan covers this hotel's room count" };
+
+      const now = new Date();
+      const term = await tx.subscription.findFirst({
+        where: { locationId, businessId, OR: [{ endDate: null }, { endDate: { gt: now } }] },
+        orderBy: { startDate: "desc" },
+        include: { plan: { select: { name: true } } },
+      });
+      if (term && term.startDate > now) {
+        return { message: "This hotel's next annual term is already scheduled" };
+      }
+      if (term && !term.endDate) return { message: "This hotel's current term has no expiry date" };
+      const currentPlan = subscriptionPlans.find((candidate) => candidate.name === term?.plan.name);
+      const upgrade = currentPlan && plan.maxRooms > currentPlan.maxRooms;
+      if (term?.endDate && !upgrade && term.endDate.getTime() - now.getTime() > 30 * 86_400_000) {
+        return { message: "Annual renewal opens 30 days before the current term ends" };
+      }
       const { currency } = input.data;
       return tx.subscriptionCheckout.create({
         data: { locationId, planKey: plan.id, currency, email, amount: currency === "NGN" ? plan.ngn : plan.usd },
@@ -63,31 +68,12 @@ export async function startSubscriptionCheckout(req: Request, res: Response) {
       res.status(409).json({ message: order.message });
       return;
     }
-    if (order.checkoutId && order.checkoutUrl) {
-      const session = await getBachsCheckout(order.checkoutId);
-      if (session.status === "expired" || session.status === "cancelled") {
-        await db.subscriptionCheckout.updateMany({
-          where: { id: order.id, closedAt: null }, data: { closedAt: new Date() },
-        });
-        res.status(409).json({ message: "The previous checkout has ended. Select a currency to start a new checkout." });
-        return;
-      }
-      if (session.status !== "open" || session.payment_status === "processing") {
-        res.status(409).json({ message: "Bachs is confirming this hotel's payment. Refresh to check the subscription." });
-        return;
-      }
-      if (order.currency !== input.data.currency) {
-        res.status(409).json({ message: `This hotel has an open checkout in ${order.currency}. Resume it from the subscription page.` });
-        return;
-      }
-      res.json({ url: order.checkoutUrl });
-      return;
-    }
-    if (order.currency !== input.data.currency) {
-      res.status(409).json({ message: `This hotel has a pending checkout in ${order.currency}. Resume it from the subscription page.` });
-      return;
-    }
-    const checkout = await createBachsCheckout(order);
+    const checkout = await createBachsCheckout(order).catch(async (error: unknown) => {
+      await db.subscriptionCheckout.updateMany({
+        where: { id: order.id, checkoutId: null }, data: { closedAt: new Date() },
+      });
+      throw error;
+    });
     await db.subscriptionCheckout.updateMany({
       where: { id: order.id, closedAt: null },
       data: { checkoutId: checkout.checkout_id, checkoutUrl: checkout.checkout_url },
@@ -113,20 +99,35 @@ export async function bachsWebhook(req: Request, res: Response) {
     res.sendStatus(400);
     return;
   }
-  const payment = successEvent.safeParse(event);
-  if (event?.type !== "collection.succeeded" || !payment.success) {
+  const parsed = checkoutEvent.safeParse(event);
+  if (!parsed.success) {
+    res.sendStatus(204);
+    return;
+  }
+  const { reference, checkout_id, status } = parsed.data.data;
+  const expired = event.type === "checkout.expired" && status === "expired";
+  const completed = event.type === "checkout.completed" && status === "completed";
+  const collected = event.type === "collection.succeeded" && status === "SUCCEEDED";
+  if (!expired && !completed && !collected) {
     res.sendStatus(204);
     return;
   }
   try {
-    const { reference, checkout_id } = payment.data.data;
     const order = await findCheckoutOrder(reference);
-    if (!order || order.closedAt || (order.checkoutId && order.checkoutId !== checkout_id)) {
+    if (!order || (order.checkoutId && order.checkoutId !== checkout_id)) {
+      res.sendStatus(204);
+      return;
+    }
+    if (expired) {
+      await db.subscriptionCheckout.updateMany({
+        where: { id: reference, closedAt: null, OR: [{ checkoutId: null }, { checkoutId: checkout_id }] },
+        data: { checkoutId: checkout_id, closedAt: new Date() },
+      });
       res.sendStatus(204);
       return;
     }
     const result = await reconcileCheckout(order, checkout_id);
-    res.sendStatus(result === "confirmed" ? 204 : result === "mismatch" ? 400 : 503);
+    res.sendStatus(result === "confirmed" || result === "review" ? 204 : result === "mismatch" ? 400 : 503);
   } catch (error) {
     console.error("Bachs payment reconciliation failed", error instanceof Error ? error.name : "Unknown error");
     res.sendStatus(503);
@@ -144,22 +145,56 @@ function findCheckoutOrder(id: string) {
 
 async function reconcileCheckout(order: CheckoutOrder, checkout_id: string) {
   const checkout = await getBachsCheckout(checkout_id);
-  if (checkout.checkout_id !== checkout_id || checkout.reference !== order.id || checkout.currency !== order.currency
-    || Number(checkout.amount) !== order.amount) return "mismatch";
-  if (checkout.status !== "completed" || checkout.payment_status !== "succeeded") return "pending";
+  if (checkout.checkout_id !== checkout_id || checkout.reference !== order.id || checkout.currency !== order.currency) return "mismatch";
+  const fullPrice = order.amount * 100;
+  const total = Math.round(Number(checkout.amount) * 100);
+  const subtotal = checkout.subtotal != null ? Math.round(Number(checkout.subtotal) * 100) : fullPrice;
+  const discount = checkout.discount ? Math.round(Number(checkout.discount.amount_off) * 100) : 0;
+  if (subtotal !== fullPrice || total !== subtotal - discount
+    || (checkout.discount && (checkout.subtotal == null || discount <= 0))) return "mismatch";
+  if (["expired", "cancelled"].includes(checkout.status) && checkout.payment_status !== "processing") {
+    await db.subscriptionCheckout.updateMany({
+      where: { id: order.id, closedAt: null }, data: { closedAt: new Date() },
+    });
+    return "ended";
+  }
+  if (checkout.status !== "completed") return "pending";
+  const complimentary = total === 0 && discount === fullPrice && discount > 0
+    && (checkout.payment_status === "no_payment_required" || (checkout.payment_status === null && checkout.charge === null));
+  const paid = total > 0 && (checkout.payment_status === "succeeded" || checkout.payment_status === "paid");
+  if (!paid && !complimentary) return "pending";
 
   const plan = subscriptionPlans.find((candidate) => candidate.id === order.planKey);
   if (!plan) throw new Error("Missing subscription plan");
   const { locationId } = order;
   const { businessId } = order.location;
-  const paidAt = new Date();
-  const paidTerm = await db.$transaction(async (tx) => {
-    await tx.location.update({ where: { id: locationId }, data: { lastActivityAt: paidAt, deletionNoticeAt: null } });
-    const claimed = await tx.subscriptionCheckout.updateMany({
-      where: { id: order.id, closedAt: null, OR: [{ checkoutId: null }, { checkoutId: checkout_id }] },
-      data: { closedAt: paidAt, checkoutId: checkout_id },
+  const outcome = await db.$transaction(async (tx) => {
+    await tx.location.update({ where: { id: locationId }, data: { lastActivityAt: new Date(), deletionNoticeAt: null } });
+    const paidAt = new Date();
+    const recorded = await tx.subscriptionPayment.findFirst({
+      where: { locationId, businessId, providerReference: checkout_id, provider: { in: ["bachs", "bachs-review"] } },
+      select: { provider: true },
     });
-    if (!claimed.count) return;
+    if (recorded) return recorded.provider === "bachs-review" ? "recorded-review" : undefined;
+    await tx.subscriptionCheckout.update({
+      where: { id: order.id }, data: { closedAt: paidAt, checkoutId: checkout_id },
+    });
+    const payment = {
+      locationId, businessId, amount: checkout.amount, currency: order.currency,
+      providerReference: checkout_id, paidAt,
+    };
+    const newerPayment = await tx.subscriptionPayment.findFirst({
+      where: { locationId, businessId, status: "SUCCESS", paidAt: { gte: order.createdAt } },
+      select: { subscriptionId: true },
+    });
+    if (newerPayment) {
+      if (complimentary) return;
+      // Old hosted links can still collect payment. Keep the receipt for billing review.
+      await tx.subscriptionPayment.create({
+        data: { ...payment, subscriptionId: newerPayment.subscriptionId, provider: "bachs-review", status: "PENDING" },
+      });
+      return "review";
+    }
     const planId = `hotelkeepa-annual-${plan.id}-${order.currency.toLowerCase()}`;
     await tx.plan.upsert({
       where: { id: planId }, update: {},
@@ -167,32 +202,39 @@ async function reconcileCheckout(order: CheckoutOrder, checkout_id: string) {
     });
     const current = await tx.subscription.findFirst({
       where: { locationId, businessId, endDate: { gt: paidAt } },
-      orderBy: { endDate: "desc" },
-      select: { endDate: true },
+      orderBy: { startDate: "desc" },
+      select: { id: true, startDate: true, endDate: true, plan: { select: { name: true } } },
     });
-    const startDate = current?.endDate ?? paidAt;
-    const endDate = new Date(startDate);
+    const currentPlan = subscriptionPlans.find((candidate) => candidate.name === current?.plan.name);
+    const upgrade = current && current.startDate <= paidAt && currentPlan && plan.maxRooms > currentPlan.maxRooms;
+    const startDate = upgrade ? paidAt : current?.endDate ?? paidAt;
+    const endDate = new Date(current?.endDate ?? paidAt);
     endDate.setUTCFullYear(endDate.getUTCFullYear() + 1);
-    return tx.subscription.create({
+    if (upgrade) {
+      await tx.subscription.update({ where: { id: current.id }, data: { renewalReminderAt: paidAt } });
+    }
+    await tx.subscription.create({
       data: {
         locationId, businessId, planId, startDate, endDate,
         subcriptionPayments: { create: {
-          locationId, businessId, amount: order.amount, currency: order.currency,
-          provider: "bachs", providerReference: checkout_id, status: "SUCCESS", paidAt,
+          ...payment, provider: "bachs", status: "SUCCESS",
         } },
       },
     });
+    return "confirmed";
   });
 
-  if (paidTerm) {
+  if (outcome === "confirmed" || outcome === "review") {
     const billingUrl = new URL("/settings/subscription", process.env.FRONTEND_URL);
     await sendEmail({
       to: order.email,
-      subject: "Hotelkeepa subscription payment confirmed",
-      html: `<p>Your ${escapeHtml(plan.name)} annual subscription payment of ${escapeHtml(order.currency)} ${order.amount.toLocaleString("en-US")} was confirmed.</p><p><a href="${escapeHtml(billingUrl.href)}">View your invoice and term dates</a></p>`,
+      subject: outcome === "review" ? "Hotelkeepa subscription payment needs review" : "Hotelkeepa subscription payment confirmed",
+      html: outcome === "review"
+        ? `<p>We received a payment from an earlier checkout after another payment updated your subscription. This payment is recorded for billing review. Contact support with checkout reference ${escapeHtml(checkout_id)}.</p>`
+        : `<p>Your ${escapeHtml(plan.name)} annual subscription checkout was confirmed. Amount paid: ${escapeHtml(order.currency)} ${Number(checkout.amount).toLocaleString("en-US", { minimumFractionDigits: 2 })}.</p><p><a href="${escapeHtml(billingUrl.href)}">View your invoice and term dates</a></p>`,
     }).catch(() => console.error("Hotelkeepa subscription confirmation email failed"));
   }
-  return "confirmed";
+  return outcome === "recorded-review" ? "review" : outcome ?? "confirmed";
 }
 
 export async function confirmSubscriptionCheckout(req: Request, res: Response) {
@@ -202,13 +244,23 @@ export async function confirmSubscriptionCheckout(req: Request, res: Response) {
     return;
   }
   try {
-    const pending = await db.subscriptionCheckout.findFirst({
-      where: { locationId: user.locationId, closedAt: null, location: { businessId: user.businessId } },
+    const scope = { locationId: user.locationId, location: { businessId: user.businessId } };
+    const reference = req.body?.reference;
+    if (reference != null && !z.uuid().safeParse(reference).success) {
+      res.status(400).json({ message: "Invalid checkout reference" });
+      return;
+    }
+    const attempt = await db.subscriptionCheckout.findFirst({
+      where: { ...scope, ...(reference ? { id: reference } : { closedAt: null }) },
+      orderBy: { createdAt: "desc" },
       select: { id: true },
     });
-    const order = pending && await findCheckoutOrder(pending.id);
-    const status = order?.checkoutId && !order.closedAt
-      ? await reconcileCheckout(order, order.checkoutId) : "pending";
+    if (reference && !attempt) {
+      res.status(404).json({ message: "This checkout was not found for the selected hotel" });
+      return;
+    }
+    const order = attempt && await findCheckoutOrder(attempt.id);
+    const status = order?.checkoutId ? await reconcileCheckout(order, order.checkoutId) : "pending";
     if (status === "mismatch") {
       res.status(409).json({ message: "Bachs returned a different amount or currency for this checkout" });
       return;
@@ -241,14 +293,14 @@ export async function downloadSubscriptionInvoice(req: Request, res: Response) {
   });
   const reference = `HK-${payment.id}`;
   const invoice = subscriptionInvoice([
-    "Paid subscription invoice",
+    "Subscription invoice",
     `Invoice number: ${reference}`,
     `Hotel: ${payment.location?.name || "Hotel location"}`,
     `Plan: ${payment.subscription.plan.name} (annual)`,
     `Term starts: ${dates.format(payment.subscription.startDate)}`,
     ...(payment.subscription.endDate ? [`Term ends: ${dates.format(payment.subscription.endDate)}`] : []),
     `Paid on: ${dates.format(payment.paidAt)}`,
-    `Amount paid: ${payment.currency} ${payment.amount.toLocaleString("en-US")}`,
+    `Amount paid: ${payment.currency} ${Number(payment.amount).toLocaleString("en-US", { minimumFractionDigits: 2 })}`,
   ]);
   res.type("application/pdf").attachment(`${reference}.pdf`).set("Cache-Control", "private, no-store").send(invoice);
 }
