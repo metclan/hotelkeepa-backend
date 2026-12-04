@@ -40,10 +40,10 @@ const renderBookingReceipt = (
     )
     .replace(/{{\s*([\w.]+)\s*}}/g, (_match, key) => escapeHtml(data[key]));
 
-const formatCurrency = (value: unknown) =>
+const formatCurrency = (value: unknown, currency: string) =>
   new Intl.NumberFormat("en-NG", {
     style: "currency",
-    currency: "NGN",
+    currency,
   }).format(Number(value ?? 0));
 
 const formatReceiptDate = (value: Date) =>
@@ -934,6 +934,9 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
             name: true,
             address: true,
             phone: true,
+            receiptTitle: true,
+            receiptFooter: true,
+            business: { select: { currency: { select: { code: true } } } },
           },
         }),
       ]);
@@ -959,7 +962,10 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
       ),
     ].join(", ");
     const totalAmount = Number(reservationInformation.totalAmount);
+    const currency = locationInformation.business.currency?.code ?? "NGN";
     const data = {
+      receiptTitle: locationInformation.receiptTitle ?? "BOOKING RECEIPT",
+      receiptFooter: locationInformation.receiptFooter ?? "THANK YOU",
       companyName: locationInformation.name ?? "",
       companyAddress: locationInformation.address ?? "",
       companyPhone: locationInformation.phone ?? "",
@@ -978,12 +984,12 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
       numberOfNights,
       rooms: reservationInformation.reservationLines.map((line) => ({
         roomNumber: line.room.roomNumber,
-        rate: formatCurrency(line.pricePerNight),
-        amount: formatCurrency(Number(line.pricePerNight) * numberOfNights),
+        rate: formatCurrency(line.pricePerNight, currency),
+        amount: formatCurrency(Number(line.pricePerNight) * numberOfNights, currency),
       })),
-      totalAmount: formatCurrency(totalAmount),
-      amountPaid: formatCurrency(totalAmountPaid),
-      balance: formatCurrency(totalAmount - totalAmountPaid),
+      totalAmount: formatCurrency(totalAmount, currency),
+      amountPaid: formatCurrency(totalAmountPaid, currency),
+      balance: formatCurrency(totalAmount - totalAmountPaid, currency),
       paymentMethod: paymentMethods || "N/A",
     };
     const receiptHtml = renderBookingReceipt(bookingReceiptTemplate, data);

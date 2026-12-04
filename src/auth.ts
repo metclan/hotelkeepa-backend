@@ -106,6 +106,7 @@ export const auth = betterAuth({
           data: {
             name: null,
             businessId: business.id,
+            defaultCheckinTime: "14:00",
           },
         });
         await tx.userLocation.create({

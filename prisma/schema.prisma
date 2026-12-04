@@ -151,6 +151,8 @@ model Location {
   products Product[]
   userAccess UserLocation[]
   activeSessions Session[]
+  receiptTitle String? @db.VarChar(100)
+  receiptFooter String? @db.VarChar(255)
   defaultCheckoutTime String @default("12:00") //12:00PM
   defaultCheckinTime  String @default("12:00") //12:00PM 
 

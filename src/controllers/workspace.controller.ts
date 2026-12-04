@@ -1,12 +1,39 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
-import { PrismaClient } from "../generated/prisma/client.js";
+import { PrismaClient, type Prisma } from "../generated/prisma/client.js";
 import { canAccessLocation, canManageDepartments } from "../lib/workspace-policy.js";
-import { locationSchema, departmentSchema, updateDepartmentSchema, departmentMembersSchema, locationMemberSchema } from "../lib/workspace-schema.js";
+import { updateLocationSchema, locationSchema, departmentSchema, updateDepartmentSchema, departmentMembersSchema, locationMemberSchema } from "../lib/workspace-schema.js";
+import { getLogoStorage, type StoredLogo } from "../lib/logo-storage.js";
 import { DEFAULT_ROLES } from "../lib/defaultRoles.js";
 
 import { bachsConfigured } from "../lib/bachs.js";
 import { subscriptionFeatures, subscriptionPlans } from "../lib/subscription-plans.js";
+
+const locationCardSelect = {
+  id: true, name: true, address: true, city: true, state: true, timezone: true, phone: true, email: true,
+  defaultCheckinTime: true, defaultCheckoutTime: true, logo: true, isActive: true,
+  _count: { select: { departments: true } },
+} satisfies Prisma.LocationSelect;
+
+const businessDetailsSelect = { name: true, countryId: true, currencyId: true } as const;
+const receiptSettingsSelect = { receiptTitle: true, receiptFooter: true } as const;
+const businessDetailsSchema = z.object({
+  name: z.string().trim().min(1, "Enter the business name").max(191),
+  countryId: z.string().min(1, "Select a country"),
+  currencyId: z.string().min(1, "Select a currency"),
+}).strict();
+const receiptSettingsSchema = z.object({
+  receiptTitle: z.string().trim().max(100),
+  receiptFooter: z.string().trim().max(255),
+}).strict();
+
+async function removeLocationLogo(key: string) {
+  try {
+    await getLogoStorage().remove(key);
+  } catch (error) {
+    console.error("Could not remove hotel logo", error instanceof Error ? error.name : "Unknown error");
+  }
+}
 
 export class WorkspaceError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -45,6 +72,45 @@ export function workspaceHandlers(db: PrismaClient) {
     return department;
   };
   return {
+    getBusinessDetails: wrap(async (req, res) => {
+      const { businessId } = scoped(req);
+      assert(req.user?.isOwner || req.locationAdmin, 403, "Hotel admin access is required");
+      const data = await db.business.findUnique({ where: { id: businessId }, select: businessDetailsSelect });
+      assert(data, 404, "Business not found");
+      res.json({ data });
+    }),
+    updateBusinessDetails: wrap(async (req, res) => {
+      const { businessId } = scoped(req);
+      assert(req.user?.isOwner, 403, "Only the business owner can edit business details");
+      const input = businessDetailsSchema.parse(req.body);
+      const [country, currency] = await Promise.all([
+        db.country.findUnique({ where: { id: input.countryId }, select: { id: true } }),
+        db.currency.findUnique({ where: { id: input.currencyId }, select: { id: true } }),
+      ]);
+      assert(country && currency, 400, "Select a valid country and currency");
+      const data = await db.business.update({ where: { id: businessId }, data: input, select: businessDetailsSelect });
+      res.json({ data });
+    }),
+    getReceiptSettings: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      assert(req.user?.isOwner || req.locationAdmin, 403, "Hotel admin access is required");
+      const data = await db.location.findFirst({
+        where: { id: locationId, businessId, isDeleted: false, isActive: true }, select: receiptSettingsSelect,
+      });
+      assert(data, 404, "Hotel not found");
+      res.json({ data });
+    }),
+    updateReceiptSettings: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      assert(req.user?.isOwner || req.locationAdmin, 403, "Hotel admin access is required");
+      const { receiptTitle, receiptFooter } = receiptSettingsSchema.parse(req.body);
+      const data = await db.location.update({
+        where: { id: locationId, businessId, isDeleted: false, isActive: true },
+        data: { receiptTitle: receiptTitle || null, receiptFooter: receiptFooter || null },
+        select: receiptSettingsSelect,
+      });
+      res.json({ data });
+    }),
     listLocations: wrap(async (req, res) => {
       assert(req.user?.businessId, 403, "Business access is required");
       const { page, limit, search } = pageSchema.parse(req.query);
@@ -53,7 +119,7 @@ export function workspaceHandlers(db: PrismaClient) {
         ...(req.user.isOwner ? {} : { userAccess: { some: { userId: req.user.id, isActive: true } } }) };
       const [data, total] = await Promise.all([
         db.location.findMany({ where, orderBy: { name: "asc" }, skip: (page - 1) * limit, take: limit,
-          select: { id: true, name: true, address: true, city: true, state: true, timezone: true, defaultCheckoutTime: true, isActive: true, _count: { select: { departments: true } } } }),
+          select: locationCardSelect }),
         db.location.count({ where }),
       ]);
       res.json({ data, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
@@ -144,6 +210,37 @@ export function workspaceHandlers(db: PrismaClient) {
         return location;
       });
       res.status(201).json({ data, message: "Hotel location created" });
+    }),
+    updateLocation: wrap(async (req, res) => {
+      const { businessId, locationId } = scoped(req);
+      const id = String(req.params.id);
+      assert(req.user?.isOwner || (req.locationAdmin && id === locationId), 403, "Only the owner or this hotel's admin can edit its details");
+      const { logo, ...details } = updateLocationSchema.parse(req.body);
+      const where = { id, businessId, isActive: true, isDeleted: false };
+      const hotel = await db.location.findFirst({ where, select: { logoKey: true } });
+      assert(hotel, 404, "Hotel not found");
+
+      let uploaded: StoredLogo | undefined;
+      if (logo) uploaded = await getLogoStorage().upload(businessId, details.name, logo);
+      let data;
+      try {
+        data = await db.location.update({
+          where: { ...where, ...(logo === undefined ? {} : { logoKey: hotel.logoKey }) },
+          data: {
+            ...details,
+            ...(logo === undefined ? {} : { logo: uploaded?.url ?? null, logoKey: uploaded?.key ?? null }),
+          },
+          select: locationCardSelect,
+        });
+      } catch (error) {
+        if (uploaded) await removeLocationLogo(uploaded.key);
+        if ((error as { code?: string })?.code === "P2025") {
+          throw new WorkspaceError(409, "This hotel changed while you were editing it. Reload and try again.");
+        }
+        throw error;
+      }
+      if (logo !== undefined && hotel.logoKey) await removeLocationLogo(hotel.logoKey);
+      res.json({ data });
     }),
     switchLocation: wrap(async (req, res) => {
       assert(req.user?.businessId && req.session?.id, 401, "Sign in to switch hotels");

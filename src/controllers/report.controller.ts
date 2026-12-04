@@ -195,7 +195,11 @@ function reservationReport(includeBookingDetails: boolean) {
             user: { select: { name: true } },
             customer: { select: { id: true, firstName: true, lastName: true } },
             reservationLines: includeBookingDetails ? {
-              select: { status: true, roomId: true, pricePerNight: true, room: { select: { id: true, roomNumber: true, status: true } } },
+              orderBy: [{ room: { roomNumber: "asc" } }, { id: "asc" }],
+              select: {
+                id: true, status: true, roomId: true, pricePerNight: true,
+                room: { select: { id: true, roomNumber: true, status: true, roomType: { select: { id: true, name: true, pricePerNight: true } } } },
+              },
             } : false,
           },
         }),
@@ -213,7 +217,7 @@ function reservationReport(includeBookingDetails: boolean) {
           payment: { select: {
             direction: true,
             paymentDate: true,
-            paymentMethods: includeBookingDetails ? false : { select: { amount: true, customLabels: { select: { label: true } } } },
+            paymentMethods: { select: { amount: true, customLabels: { select: { label: true } } } },
           } },
         },
       });

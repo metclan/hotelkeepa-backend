@@ -24,9 +24,11 @@ test("accepts all three operation choices and rejects unknown presets", () => {
   assert.equal(schema.safeParse({ ...details, setupPreset: "anything" }).success, false);
 });
 
-test("validates local checkout clock and IANA timezone", () => {
+test("validates local check-in and checkout clocks and IANA timezone", () => {
   for (const defaultCheckoutTime of ["00:00", "23:59", "11:30"]) assert.equal(schema.safeParse({ ...details, defaultCheckoutTime }).success, true);
   for (const defaultCheckoutTime of ["24:00", "12:60", "9:00", "noon"]) assert.equal(schema.safeParse({ ...details, defaultCheckoutTime }).success, false);
+  assert.equal(schema.parse({ ...details, defaultCheckinTime: "14:30" }).defaultCheckinTime, "14:30");
+  assert.equal(schema.safeParse({ ...details, defaultCheckinTime: "24:00" }).success, false);
   assert.equal(schema.safeParse({ ...details, timezone: "Mars/Hotel" }).success, false);
   assert.equal(schema.safeParse({ ...details, timezone: "UTC" }).success, true);
 });

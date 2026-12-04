@@ -1,3 +1,4 @@
+import { workspace } from "../../controllers/workspace.controller.js";
 import { Router } from "express";
 import { settingRouter } from "./setting.route.js";
 import { roomTypeRouter } from "./roomtype.route.js";
@@ -25,6 +26,10 @@ router.use("/onboard", onboardRouter);
 router.use("/settings", settingRouter);
 router.use(requireOnboarding);
 router.use(loadPermissions);
+router.get("/settings/business", workspace.getBusinessDetails);
+router.patch("/settings/business", workspace.updateBusinessDetails);
+router.get("/settings/invoice", workspace.getReceiptSettings);
+router.patch("/settings/invoice", workspace.updateReceiptSettings);
 router.use("/auth", authRouter);
 router.use("/room-types", roomTypeRouter);
 router.use("/rooms", roomRouter);

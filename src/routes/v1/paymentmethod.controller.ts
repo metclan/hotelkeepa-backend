@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  createPaymentMethod,
   fetchPaymentMethodById,
   fetchPaymentMethods,
   updatePaymentMethod,
@@ -9,6 +10,7 @@ const router = Router();
 
 // Payment method routes
 router.get("/", fetchPaymentMethods);
+router.post("/", createPaymentMethod);
 router.get("/:id", fetchPaymentMethodById);
 router.put("/:id", updatePaymentMethod);
 

@@ -29,7 +29,7 @@ export const onboardNewBusiness = async (req: Request, res: Response) => {
       });
       return;
     }
-    const { hotelName, countryId, currencyId, setupPreset, address, city, state, defaultCheckoutTime, timezone, logo } = result.data;
+    const { hotelName, countryId, currencyId, setupPreset, address, city, state, defaultCheckinTime, defaultCheckoutTime, timezone, logo } = result.data;
     // Verify ownership against persisted data before writing an external object.
     const owner = await prisma.user.findUnique({ where: { id: user.id } });
     if (!owner?.isOwner || !owner.businessId || !owner.locationId || owner.businessId !== user.businessId) {
@@ -68,7 +68,14 @@ export const onboardNewBusiness = async (req: Request, res: Response) => {
       }
       await tx.location.update({
         where: { id: existingLocation.id },
-        data: { trialEndsAt: existingLocation.trialEndsAt ?? new Date(Date.now() + 3 * 86_400_000), name: hotelName, setupPreset, address, city, state, defaultCheckoutTime, timezone, logo: uploadedLogo?.url ?? null, logoKey: uploadedLogo?.key ?? null },
+        data: {
+          trialEndsAt: existingLocation.trialEndsAt ?? new Date(Date.now() + 3 * 86_400_000),
+          name: hotelName, setupPreset, address, city, state,
+          ...(defaultCheckinTime === undefined ? {} : { defaultCheckinTime }),
+          defaultCheckoutTime, timezone,
+          logo: uploadedLogo?.url ?? null,
+          logoKey: uploadedLogo?.key ?? null,
+        },
       });
       const departments = setupPreset === "full_service"
         ? [

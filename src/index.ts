@@ -25,6 +25,7 @@ app.use(
 app.all("/api/auth/{*any}", toNodeHandler(auth));
 // Allow a small inline hotel logo only on the onboarding endpoint.
 app.use("/api/v1/onboard/business", express.json({ limit: "300kb" }));
+app.patch("/api/v1/locations/:id", express.json({ limit: "300kb" }));
 app.use("/api/v1/products", express.json({ limit: "300kb" }));
 app.post("/api/v1/webhooks/bachs", express.raw({ type: "application/json" }), bachsWebhook);
 app.use(express.json());

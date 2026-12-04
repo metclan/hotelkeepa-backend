@@ -236,3 +236,58 @@ test("subscription prices follow the selected hotel's room count and are admin-o
     assert.deepEqual(plan ? [plan.ngn, plan.usd] : null, price);
   }
 });
+
+test("hotel edits enforce the target hotel's scope and preserve the logo unless explicitly changed", async () => {
+  const details = {
+    name: "Updated hotel", address: "10 Main Street", city: "Ikeja", state: "Lagos",
+    timezone: "Africa/Lagos", defaultCheckinTime: "14:00", defaultCheckoutTime: "12:00",
+  };
+  const where = { id: hotel.id, businessId: user.businessId, isActive: true, isDeleted: false };
+  const updates: unknown[] = [];
+  const db = {
+    location: {
+      findFirst: async (query: { where: typeof where }) => {
+        assert.deepEqual(query.where, where);
+        return { logoKey: null };
+      },
+      update: async (query: { where: typeof where; data: unknown }) => {
+        updates.push({ where: query.where, data: query.data });
+        return { id: hotel.id, ...details };
+      },
+    },
+  };
+  const edit = { params: { id: hotel.id }, body: details };
+  assert.equal((await invoke(db, "updateLocation", request(edit))).statusCode, 403);
+  assert.equal((await invoke(db, "updateLocation", request({ ...edit, locationAdmin: true }))).statusCode, 403);
+  assert.equal((await invoke(db, "updateLocation", request({ ...edit, locationAdmin: true, user: { ...user, locationId: hotel.id } }))).statusCode, 200);
+  const owner = { ...user, isOwner: true };
+  assert.equal((await invoke(db, "updateLocation", request({ ...edit, user: owner, body: { ...details, logo: null } }))).statusCode, 200);
+  assert.equal((await invoke(db, "updateLocation", request({ ...edit, user: owner, body: { ...details, defaultCheckinTime: "25:00" } }))).statusCode, 400);
+  assert.deepEqual(updates, [
+    { where, data: details },
+    { where: { ...where, logoKey: null }, data: { ...details, logo: null, logoKey: null } },
+  ]);
+});
+
+test("invoice settings are scoped to the selected hotel and business details are owner-editable", async () => {
+  const changes: unknown[] = [];
+  const where = { id: user.locationId, businessId: user.businessId, isDeleted: false, isActive: true };
+  const db = {
+    location: {
+      update: async (query: { where: typeof where; data: unknown }) => {
+        assert.deepEqual(query.where, where);
+        changes.push(query.data);
+        return query.data;
+      },
+    },
+    business: {
+      update: async () => { assert.fail("Hotel admins cannot change business-wide settings"); },
+    },
+  };
+  const body = { receiptTitle: " Guest receipt ", receiptFooter: " " };
+  assert.equal((await invoke(db, "updateReceiptSettings", request({ body }))).statusCode, 403);
+  assert.equal((await invoke(db, "updateReceiptSettings", request({ locationAdmin: true, body }))).statusCode, 200);
+  assert.equal((await invoke(db, "updateReceiptSettings", request({ locationAdmin: true, body: { ...body, locationId: hotel.id } }))).statusCode, 400);
+  assert.equal((await invoke(db, "updateBusinessDetails", request({ locationAdmin: true }))).statusCode, 403);
+  assert.deepEqual(changes, [{ receiptTitle: "Guest receipt", receiptFooter: null }]);
+});

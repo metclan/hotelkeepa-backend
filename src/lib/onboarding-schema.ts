@@ -18,6 +18,7 @@ export const onboardingNewBusinessSchema = z.object({
   countryId: z.string().trim().min(1, "Country is required"),
   currencyId: z.string().trim().min(1, "Currency is required"),
   setupPreset: z.enum(["reservations_only", "reservations_bar", "full_service"]),
+  defaultCheckinTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Enter a valid check-in time").optional(),
   defaultCheckoutTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Enter a valid checkout time"),
   timezone: z.string().min(1).max(100).refine((value) => {
     try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; }
