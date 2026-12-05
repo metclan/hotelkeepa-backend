@@ -2,7 +2,7 @@ import { z } from "zod";
 import { Request, Response } from "express";
 import { Prisma, PrismaClient } from "../generated/prisma/client.js";
 import { PaymentStatus, ReservationRoomStatus, RoomStatus } from "../generated/prisma/enums.js";
-import { hotelDayRange } from "../utils/hotel-day-range.js";
+import { hotelDayRange, hotelStay } from "../utils/hotel-day-range.js";
 import { sendTelegramError } from "../utils/telegram.js";
 import { generatesIds } from "../utils/generateIds.js";
 import { formatPaymentMethod } from "../utils/payment-format.js";
@@ -24,23 +24,33 @@ const formatReceiptDate = (value: Date, timeZone: string) =>
     timeZone,
   }).format(value);
 
-const getNumberOfNights = (arrivalDate: Date, departureDate: Date) => {
-  const millisecondsPerDay = 1000 * 60 * 60 * 24;
-  const nights = Math.ceil(
-    (departureDate.getTime() - arrivalDate.getTime()) / millisecondsPerDay,
-  );
-  return Math.max(nights, 1);
-};
+const staySelect = {
+  hotelBusinessDate: true,
+  stayNights: true,
+  location: { select: { timezone: true } },
+} satisfies Prisma.ReservationSelect;
 
-const startOfDay = (value: string) => {
-  const date = new Date(value);
-  date.setHours(0, 0, 0, 0);
-  return date;
-};
+function withStay<T extends {
+  arrivalDate: Date;
+  departureDate: Date;
+  hotelBusinessDate: Date | null;
+  stayNights: number | null;
+  location: { timezone: string };
+}>({ location, stayNights, hotelBusinessDate, ...booking }: T) {
+  const stay = stayNights != null && hotelBusinessDate
+    ? { stayNights, hotelBusinessDate }
+    : hotelStay(booking.arrivalDate, booking.departureDate, location.timezone);
+  return {
+    ...booking,
+    hotelBusinessDate: stay.hotelBusinessDate.toISOString().slice(0, 10),
+    stayNights: stay.stayNights,
+  };
+}
+
 export const bookingSchema = z
   .object({
     customerId: z.string().trim().min(1, "Guest is required"),
-    reservationDate: z.string().trim().min(1, "Reservation date is required"),
+    reservationDate: z.string().trim().refine(value => Number.isFinite(Date.parse(value)), "Enter a valid reservation date"),
     arrivalDate: z.string().trim().min(1, "Arrival date and time is required"),
     autoCheckIn: z.boolean().default(false),
     departureDate: z
@@ -70,14 +80,6 @@ export const bookingSchema = z
       )
       .min(1, "Select at least one room"),
   })
-  .refine(
-    (values) =>
-      startOfDay(values.arrivalDate) >= startOfDay(values.reservationDate),
-    {
-      message: "Arrival must be on or after the reservation date",
-      path: ["arrivalDate"],
-    },
-  )
   .refine(
     (values) => new Date(values.departureDate) > new Date(values.arrivalDate),
     {
@@ -133,15 +135,31 @@ export const createBooking = async (req: Request, res: Response) => {
     // Check for availability of rooms
     const roomIds = rooms.map((r: { roomId: string }) => r.roomId);
     const paymentIds = [...new Set(payments.map((payment) => payment.paymentMethodId))];
-    const [guest, selectedRooms, paymentMethodCount] = await Promise.all([
+    const [guest, selectedRooms, paymentMethodCount, hotel] = await Promise.all([
       prisma.customer.findFirst({ where: { id: customerId, businessId: user.businessId, locationId: user.locationId } }),
       prisma.room.findMany({ where: { id: { in: roomIds }, locationId: user.locationId }, select: { id: true, status: true } }),
       prisma.customLabels.count({ where: { id: { in: paymentIds }, locationId: user.locationId, type: "payment", isActive: true } }),
+      prisma.location.findUnique({ where: { id: user.locationId }, select: { timezone: true, hotelDayStart: true } }),
     ]);
-    if (!guest || selectedRooms.length !== roomIds.length || paymentMethodCount !== paymentIds.length) {
+    if (!hotel || !guest || selectedRooms.length !== roomIds.length || paymentMethodCount !== paymentIds.length) {
       res.status(400).json({ message: "Guest, rooms and payment methods must belong to the selected hotel" });
       return;
     }
+    const arrival = new Date(arrivalDate);
+    const departure = new Date(departureDate);
+    const bookingDay = hotelStay(new Date(reservationDate), departure, hotel.timezone).hotelBusinessDate;
+    const actualArrivalDay = hotelStay(arrival, departure, hotel.timezone).hotelBusinessDate;
+    if (actualArrivalDay < bookingDay) {
+      res.status(400).json({ message: "Arrival must be on or after the reservation date", errors: [{ field: "arrivalDate", message: "Arrival must be on or after the reservation date" }] });
+      return;
+    }
+    const stay = hotelStay(arrival, departure, hotel.timezone, hotel.hotelDayStart);
+    const expectedTotal = rooms.reduce((total, room) => total.plus(new Prisma.Decimal(room.pricePerNight).times(stay.stayNights)), new Prisma.Decimal(0));
+    if (rooms.some(room => room.nights !== stay.stayNights) || !expectedTotal.toDecimalPlaces(2).equals(new Prisma.Decimal(totalAmount).toDecimalPlaces(2))) {
+      res.status(400).json({ message: "The booking total does not match the hotel stay. Refresh the booking and review the selected dates." });
+      return;
+    }
+
     const maintenanceRoomIds = selectedRooms.filter(room => room.status === "maintenance").map(room => room.id);
     if (maintenanceRoomIds.length) {
       res.status(409).json({ message: "Rooms under maintenance cannot be booked.", unavailableRooms: maintenanceRoomIds });
@@ -210,6 +228,7 @@ export const createBooking = async (req: Request, res: Response) => {
           paymentStatus,
           arrivalDate,
           departureDate,
+          ...stay,
           totalAmount,
         },
       });
@@ -312,9 +331,9 @@ export const fetchReservations = async (req: Request, res: Response) => {
     if (arrival || checkout) {
       const hotel = await prisma.location.findUnique({
         where: { id: user.locationId },
-        select: { timezone: true },
+        select: { timezone: true, hotelDayStart: true },
       });
-      const { start, end } = hotelDayRange(new Date(), hotel?.timezone ?? "Africa/Lagos");
+      const { start, end } = hotelDayRange(new Date(), hotel?.timezone ?? "Africa/Lagos", arrival ? hotel?.hotelDayStart : undefined);
       if (arrival) where.arrivalDate = { gte: start, lt: end };
       if (checkout) where.departureDate = { gte: start, lt: end };
     }
@@ -337,6 +356,7 @@ export const fetchReservations = async (req: Request, res: Response) => {
       user: { select: { name: true } },
       arrivalDate: true,
       departureDate: true,
+      ...staySelect,
       customer: { select: { id: true, firstName: true, lastName: true, phone: true } },
     } satisfies Prisma.ReservationSelect;
     const query = {
@@ -369,7 +389,7 @@ export const fetchReservations = async (req: Request, res: Response) => {
       prisma.reservation.count({ where }),
     ]);
     res.status(200).json({
-      data: reservations,
+      data: reservations.map(withStay),
       pagination: {
         limit,
         page,
@@ -452,6 +472,7 @@ export const fetchReservationCalendar = async (req: Request, res: Response) => {
                   bookingNumber: true,
                   arrivalDate: true,
                   departureDate: true,
+                  ...staySelect,
                   customer: { select: { firstName: true, lastName: true, phone: true } },
                 },
               },
@@ -473,7 +494,7 @@ export const fetchReservationCalendar = async (req: Request, res: Response) => {
         roomTypes,
         rooms: rooms.map(({ reservationLines, ...room }) => ({
           ...room,
-          stays: reservationLines.map(({ reservation, ...line }) => ({ ...line, ...reservation })),
+          stays: reservationLines.map(({ reservation, ...line }) => ({ ...line, ...withStay(reservation) })),
         })),
       },
     });
@@ -566,6 +587,7 @@ export const fetchReservationById = async (req: Request, res: Response) => {
         },
         arrivalDate: true,
         departureDate: true,
+        ...staySelect,
         customer: {
           select: {
             id: true,
@@ -581,7 +603,7 @@ export const fetchReservationById = async (req: Request, res: Response) => {
       res.status(403).json({ message: "Reservation not found " });
       return;
     }
-    res.status(200).json({ data: fetchReservation });
+    res.status(200).json({ data: withStay(fetchReservation) });
   } catch (error) {
     sendTelegramError(
       error instanceof Error ? error : new Error(String(error)),
@@ -883,6 +905,7 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
             },
             arrivalDate: true,
             departureDate: true,
+            ...staySelect,
             customer: {
               select: {
                 firstName: true,
@@ -925,10 +948,7 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
       res.status(403).json({ message: "Reservation not found " });
       return;
     }
-    const numberOfNights = getNumberOfNights(
-      reservationInformation.arrivalDate,
-      reservationInformation.departureDate,
-    );
+    const { stayNights: numberOfNights, hotelBusinessDate } = withStay(reservationInformation);
     const paid = paymentInformation.reduce((sum, payment) => {
       const applied = payment.allocations.reduce((amount, allocation) => amount.plus(allocation.amountApplied), new Prisma.Decimal(0));
       return payment.direction === "ingoing" ? sum.plus(applied) : sum.minus(applied);
@@ -956,7 +976,7 @@ export const printBookingReceipt = async (req: Request, res: Response) => {
           ["Guest", settings.showGuest ? [customer.firstName, customer.lastName].filter(Boolean).join(" ") : null],
           ["Guest phone", settings.showGuestPhone ? customer.phone : null],
         ],
-        settings.showStay ? [["Arrival", date(arrivalDate)], ["Departure", date(departureDate)], ["Nights", numberOfNights]] : [],
+        settings.showStay ? [["Arrival", date(arrivalDate)], ["Departure", date(departureDate)], ["Nights", numberOfNights], ["Hotel day", hotelBusinessDate]] : [],
       ],
       columns: settings.showRooms ? ["Room", "Nightly rate", "Amount"] : [],
       lines: reservationLines.map((line) => [line.room.roomNumber, currency(line.pricePerNight), currency(line.pricePerNight.times(numberOfNights))]),

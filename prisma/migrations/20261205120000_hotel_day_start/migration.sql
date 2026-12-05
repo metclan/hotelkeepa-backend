@@ -1,0 +1,5 @@
+ALTER TABLE `Location` ADD COLUMN `hotelDayStart` VARCHAR(191) NOT NULL DEFAULT '00:00';
+
+ALTER TABLE `Reservation`
+  ADD COLUMN `hotelBusinessDate` DATE NULL,
+  ADD COLUMN `stayNights` INTEGER NULL;

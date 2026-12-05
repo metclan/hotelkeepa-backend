@@ -156,6 +156,7 @@ model Location {
   bookingPrintSettings Json?
   salesPrintSettings Json?
   reportPrintSettings Json?
+  hotelDayStart       String @default("00:00")
   defaultCheckoutTime String @default("12:00") //12:00PM
   defaultCheckinTime  String @default("12:00") //12:00PM 
 
@@ -269,6 +270,8 @@ model Reservation {
   reservationDate DateTime
   arrivalDate     DateTime
   departureDate   DateTime
+  hotelBusinessDate DateTime? @db.Date
+  stayNights Int?
   totalAmount Decimal @db.Decimal(10,2)
   bookingNumber String?
   paymentStatus PaymentStatus

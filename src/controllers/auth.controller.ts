@@ -26,7 +26,7 @@ export const getMe = async (req: Request, res: Response) => {
           select: {
             timezone: true,
             logo: true,
-            defaultCheckoutTime: true,
+            hotelDayStart: true, defaultCheckoutTime: true,
             defaultCheckinTime: true,
           },
         },
@@ -48,7 +48,7 @@ export const getMe = async (req: Request, res: Response) => {
     const [businessLocation, role] = await Promise.all([
       prisma.location.findUnique({ where: { id: req.user!.locationId ?? "" }, select: {
         id: true, name: true, address: true, city: true, state: true, timezone: true, logo: true, phone: true, email: true,
-        defaultCheckoutTime: true, defaultCheckinTime: true,
+        hotelDayStart: true, defaultCheckoutTime: true, defaultCheckinTime: true,
       } }),
       req.user!.roleId ? prisma.role.findFirst({ where: { id: req.user!.roleId, locationId: req.user!.locationId }, select: { id: true, name: true, isAdmin: true } }) : null,
     ]);

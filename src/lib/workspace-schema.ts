@@ -8,7 +8,7 @@ const timezone = z.string().min(1).max(100).refine((value) => {
 }, "Select a valid timezone");
 export const locationSchema = z.object({
   name, address: name, city: name, state: name,
-  timezone, defaultCheckoutTime: clock.default("12:00"), defaultCheckinTime: clock.default("14:00"),
+  timezone, hotelDayStart: clock.optional(), defaultCheckoutTime: clock.default("12:00"), defaultCheckinTime: clock.default("14:00"),
   setupPreset: z.enum(["reservations_only", "reservations_bar", "full_service"]).default("reservations_only"),
 }).strict();
 export const updateLocationSchema = locationSchema.omit({

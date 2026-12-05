@@ -12,7 +12,7 @@ import { bookingPrintSchema, printLogoUrl, readPrintSettings, reportPrintSchema,
 
 const locationCardSelect = {
   id: true, name: true, address: true, city: true, state: true, timezone: true, phone: true, email: true,
-  defaultCheckinTime: true, defaultCheckoutTime: true, logo: true, isActive: true,
+  hotelDayStart: true, defaultCheckinTime: true, defaultCheckoutTime: true, logo: true, isActive: true,
   _count: { select: { departments: true } },
 } satisfies Prisma.LocationSelect;
 

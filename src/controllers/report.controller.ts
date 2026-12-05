@@ -192,6 +192,8 @@ function reservationReport(includeBookingDetails: boolean) {
             reservationDate: true,
             arrivalDate: true,
             departureDate: true,
+            stayNights: true,
+            hotelBusinessDate: true,
             user: { select: { id: true, name: true } },
             customer: { select: { id: true, firstName: true, lastName: true, phone: includeBookingDetails } },
             reservationLines: includeBookingDetails ? {
@@ -234,7 +236,11 @@ function reservationReport(includeBookingDetails: boolean) {
         payments.set(transactionId, entries);
       }
       res.json({
-        data: bookings.map(booking => ({ ...booking, payments: payments.get(booking.id) ?? [] })),
+        data: bookings.map(booking => ({
+          ...booking,
+          hotelBusinessDate: booking.hotelBusinessDate?.toISOString().slice(0, 10) ?? null,
+          payments: payments.get(booking.id) ?? [],
+        })),
         pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
       });
     } catch (error) {
