@@ -192,8 +192,8 @@ function reservationReport(includeBookingDetails: boolean) {
             reservationDate: true,
             arrivalDate: true,
             departureDate: true,
-            user: { select: { name: true } },
-            customer: { select: { id: true, firstName: true, lastName: true } },
+            user: { select: { id: true, name: true } },
+            customer: { select: { id: true, firstName: true, lastName: true, phone: includeBookingDetails } },
             reservationLines: includeBookingDetails ? {
               orderBy: [{ room: { roomNumber: "asc" } }, { id: "asc" }],
               select: {
@@ -249,6 +249,51 @@ function reservationReport(includeBookingDetails: boolean) {
 
 export const fetchReservationsReport = reservationReport(true);
 export const fetchPaymentsReport = reservationReport(false);
+
+export function reportFilterOptions(report: "reservations" | "payments") {
+  return async (req: Request, res: Response) => {
+    const locationId = req.user?.locationId;
+    const parsed = z.object({
+      kind: report === "reservations" ? z.enum(["users", "roomTypes"]) : z.enum(["users", "paymentMethods"]),
+      search: z.string().trim().max(191).default(""),
+    }).safeParse(req.query);
+    if (!locationId || !parsed.success) {
+      res.status(400).json({ message: "Select a hotel and a valid report filter." });
+      return;
+    }
+    const { kind, search } = parsed.data;
+    const contains = search ? { contains: search } : undefined;
+    try {
+      if (kind === "users") {
+        const data = await prisma.user.findMany({
+          where: { name: contains, reservations: { some: { locationId } } },
+          select: { id: true, name: true }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 100,
+        });
+        res.json({ data });
+      } else if (kind === "roomTypes") {
+        const data = await prisma.roomType.findMany({
+          where: { locationId, name: contains, rooms: { some: { reservationLines: { some: { reservation: { locationId } } } } } },
+          select: { id: true, name: true }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 100,
+        });
+        res.json({ data });
+      } else {
+        const data = await prisma.customLabels.findMany({
+          where: {
+            locationId, type: "payment", label: contains,
+            OR: [{ isActive: true }, { paymentMethods: { some: {
+              payment: { locationId, allocations: { some: { transactionType: "reservation" } } },
+            } } }],
+          },
+          select: { label: true }, distinct: ["label"], orderBy: { label: "asc" }, take: 100,
+        });
+        res.json({ data: data.map(({ label }) => ({ id: label, name: label })) });
+      }
+    } catch (error) {
+      console.error("Could not load report filters", error);
+      res.status(500).json({ message: "Failed to load report filters." });
+    }
+  };
+}
 
 export async function fetchOccupancyReport(req: Request, res: Response) {
   const locationId = req.user?.locationId;

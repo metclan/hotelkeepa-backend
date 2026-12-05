@@ -39,6 +39,22 @@ const departmentScope = (req: Request) => req.allDepartments
   ? {}
   : { users: { some: { userId: req.user!.id, isActive: true } } };
 
+export const searchDiningTableDepartments = async (req: Request, res: Response) => {
+  const locationId = req.user?.locationId;
+  if (!locationId) { res.status(403).json({ message: "No hotel is selected" }); return; }
+  try {
+    const search = z.string().trim().max(191).optional().parse(req.query.search);
+    const data = await prisma.department.findMany({
+      where: { locationId, isActive: true, managesTables: true, ...departmentScope(req),
+        name: search ? { contains: search } : undefined },
+      orderBy: [{ name: "asc" }, { id: "asc" }], select: { id: true, name: true }, take: 100,
+    });
+    res.json({ data });
+  } catch (error) {
+    sendError(res, error);
+  }
+};
+
 export const listDiningTables = async (req: Request, res: Response) => {
   try {
     const locationId = req.user?.locationId;

@@ -208,8 +208,10 @@ export const fetchRoomFilterOptions = async (req: Request, res: Response) => {
     return;
   }
   try {
+    const parsed = z.string().trim().max(191).optional().safeParse(req.query.search);
+    if (!parsed.success) { res.status(400).json({ message: "Invalid room type search." }); return; }
     const roomTypes = await prisma.roomType.findMany({
-      where: { locationId },
+      where: { locationId, name: parsed.data ? { contains: parsed.data } : undefined },
       orderBy: [{ name: "asc" }, { id: "asc" }],
       select: { id: true, name: true },
     });

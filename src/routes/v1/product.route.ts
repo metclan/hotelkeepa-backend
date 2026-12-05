@@ -49,10 +49,12 @@ function handle(action: (req: Request, res: Response, locationId: string) => Pro
 }
 
 router.get("/options", requirePermission("products:view"), handle(async (req, res, locationId) => {
+  const { search } = z.object({ search: z.string().trim().max(191).optional() }).parse(req.query);
+  const byName = search ? { contains: search } : undefined;
   const [categories, units, departments] = await Promise.all([
-    db.productCategory.findMany({ where: { locationId }, orderBy: { name: "asc" } }),
-    db.productUnit.findMany({ where: { locationId }, orderBy: { name: "asc" } }),
-    db.department.findMany({ where: departmentsFor(req, locationId), orderBy: { name: "asc" }, select: { id: true, name: true, canSell: true } }),
+    db.productCategory.findMany({ where: { locationId, name: byName }, orderBy: { name: "asc" } }),
+    db.productUnit.findMany({ where: { locationId, ...(search && { OR: [{ name: byName }, { symbol: byName }] }) }, orderBy: { name: "asc" } }),
+    db.department.findMany({ where: { ...departmentsFor(req, locationId), name: byName }, orderBy: { name: "asc" }, select: { id: true, name: true, canSell: true } }),
   ]);
   res.json({ categories, units, departments });
 }));
@@ -105,6 +107,25 @@ router.get("/", requirePermission("products:view"), handle(async (req, res, loca
     db.product.count({ where }),
   ]);
   res.json({ data: data.map(product => ({ ...product, inventory: product.inventory.map(({ batches, ...row }) => ({ ...row, hasSold: batches.length > 0 })) })), total });
+}));
+
+router.get("/adjustments/filter-users", requirePermission("products:view"), handle(async (req, res, locationId) => {
+  const search = z.string().trim().max(191).optional().parse(req.query.search);
+  const department = departmentsFor(req, locationId);
+  delete department.isActive;
+  delete department.holdsInventory;
+  const actors = await db.productStockAdjustment.findMany({
+    where: { inventory: { locationId, department } },
+    distinct: ["userId"], select: { userId: true },
+  });
+  const data = await db.user.findMany({
+    where: {
+      businessId: req.user!.businessId, id: { in: actors.map(actor => actor.userId) },
+      name: search ? { contains: search } : undefined,
+    },
+    select: { id: true, name: true }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 100,
+  });
+  res.json({ data });
 }));
 
 router.get("/adjustments", requirePermission("products:view"), handle(async (req, res, locationId) => {
@@ -239,9 +260,10 @@ router.delete("/adjustments/:id", requirePermission("products:manage"), handle(a
 }));
 
 router.get("/:id/history", requirePermission("products:view"), handle(async (req, res, locationId) => {
-  const { page, limit, type, direction, departmentId, dateFrom, dateTo } = z.object({
+  const { page, limit, type, direction, departmentId, dateFrom, dateTo, departmentSearch } = z.object({
     page: z.coerce.number().int().min(1).max(100000).default(1), limit: z.coerce.number().int().min(1).max(100).default(20),
     type: z.enum(["opening", "adjustment", "adjustment_edited", "adjustment_deleted", "purchase", "sale", "transfer"]).optional(),
+    departmentSearch: z.string().trim().max(191).optional(),
     direction: z.enum(["in", "out"]).optional(), departmentId: name.optional(), dateFrom: date.optional(), dateTo: date.optional(),
   }).parse(req.query);
   const productId = String(req.params.id);
@@ -251,6 +273,15 @@ router.get("/:id/history", requirePermission("products:view"), handle(async (req
     select: { id: true },
   });
   if (!product) { res.status(404).json({ message: "Product not found" }); return; }
+  const departmentWhere = { ...department, productInventory: { some: { productId } } };
+  if (departmentSearch !== undefined) {
+    const departments = await db.department.findMany({
+      where: { ...departmentWhere, name: departmentSearch ? { contains: departmentSearch } : undefined },
+      select: { id: true, name: true }, orderBy: [{ name: "asc" }, { id: "asc" }], take: 100,
+    });
+    res.json({ departments });
+    return;
+  }
   const where: Prisma.StockMovementWhereInput = {
     batch: { productId, departmentId, inventory: { locationId, department } }, type,
     quantity: direction === "in" ? { gt: 0 } : direction === "out" ? { lt: 0 } : undefined,
@@ -268,7 +299,7 @@ router.get("/:id/history", requirePermission("products:view"), handle(async (req
     db.stockMovement.count({ where }),
   ]);
   const memos = await db.stockAdjustmentMemo.findMany({ where: { id: { in: data.filter(row => row.type.startsWith("adjustment")).map(row => row.referenceId) } }, select: { id: true, memoNumber: true } });
-  const departments = await db.department.findMany({ where: { ...department, productInventory: { some: { productId } } }, select: { id: true, name: true }, orderBy: { name: "asc" } });
+  const departments = await db.department.findMany({ where: departmentWhere, select: { id: true, name: true }, orderBy: { name: "asc" } });
   res.json({ data: data.map(row => ({ ...row, reference: row.type === "sale" ? row.reason : memos.find(memo => memo.id === row.referenceId)?.memoNumber ?? row.referenceId })), total, departments });
 }));
 

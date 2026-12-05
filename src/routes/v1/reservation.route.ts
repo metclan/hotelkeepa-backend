@@ -1,3 +1,4 @@
+import { fetchRoomFilterOptions } from "../../controllers/room.controller.js";
 import { requireHotelSubscription } from "../../middleware/hotel-subscription.js";
 import { requirePermission } from "../../middleware/middleware.js";
 import {
@@ -18,6 +19,7 @@ import { Router } from "express";
 
 const router = Router();
 router.get("/", requirePermission("bookings:view"), fetchReservations);
+router.get("/room-type-options", requirePermission("bookings:view"), fetchRoomFilterOptions);
 router.get("/calendar", requirePermission("bookings:view"), fetchReservationCalendar);
 router.get("/current-room/:roomId", requirePermission("rooms:view", "bookings:view"), fetchCurrentRoomReservation);
 router.get("/:reservationId/payment", requirePermission("bookings:view"), fetchReservationPayment);
