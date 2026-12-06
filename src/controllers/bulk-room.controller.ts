@@ -1,3 +1,4 @@
+import { recordActivity } from "../lib/activity-log.js";
 import type { Request, Response } from "express";
 import { PrismaClient } from "../generated/prisma/client.js";
 import { bulkRoomNumbers, bulkRoomSchema } from "../lib/bulk-room-schema.js";
@@ -29,6 +30,8 @@ export function bulkRoomHandler(db: PrismaClient) {
         }
         // Keep the batch atomic, including concurrent unique-key conflicts.
         const created = await tx.room.createMany({ data: roomNumbers.map((roomNumber) => ({ locationId: user.locationId!, roomNumber, roomTypeId, floor: floor || undefined, status })) });
+        const rooms = await tx.room.findMany({ where: { locationId: user.locationId, roomNumber: { in: roomNumbers } }, select: { id: true } });
+        await recordActivity(tx, user, "Rooms created in bulk", "Room", rooms[0].id, roomNumbers.length === 1 ? roomNumbers[0] : `${startNumber}–${endNumber}`, rooms.map(room => room.id));
         return { count: created.count, roomNumbers };
       });
       res.status(201).json({ data, message: `${data.count} rooms created successfully` });

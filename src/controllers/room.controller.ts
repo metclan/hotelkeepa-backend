@@ -1,6 +1,8 @@
+import { roomBookingOverlap } from "../lib/reservation-availability.js";
+import { recordActivity } from "../lib/activity-log.js";
 import { Response, Request } from "express";
 import { z } from "zod";
-import { Prisma, PrismaClient } from "../generated/prisma/client.js";
+import { PrismaClient } from "../generated/prisma/client.js";
 import { sendTelegramError } from "../utils/telegram.js";
 
 export const ROOM_STATUSES = [
@@ -64,14 +66,17 @@ export const createRoom = async (req: Request, res: Response) => {
       res.status(409).json({ message: "Room already exists " });
       return;
     }
-    await prisma.room.create({
-      data: {
-        locationId: user.locationId,
-        roomNumber,
-        roomTypeId,
-        floor,
-        status,
-      },
+    await prisma.$transaction(async tx => {
+      const saved = await tx.room.create({
+        data: {
+          locationId: user.locationId,
+          roomNumber,
+          roomTypeId,
+          floor,
+          status,
+        },
+      });
+      await recordActivity(tx, user, "Room created", "Room", saved.id, saved.roomNumber, [saved.id]);
     });
     res.status(200).json({ message: "Created room successfully" });
   } catch (error) {
@@ -129,14 +134,9 @@ export const fetchRooms = async (req: Request, res: Response) => {
     if (roomTypeId) where.roomTypeId = { in: roomTypeId.split(",").filter(Boolean) };
     if (status) where.status = { in: status.split(",").filter(Boolean) };
 
-    const conflictingReservationWhere: Prisma.ReservationLineWhereInput = hasDateRange
-      ? {
-          status: { notIn: ["cancelled", "checked_out", "no_show"] },
-          reservation: {
-            arrivalDate: { lt: departureDate },
-            departureDate: { gt: arrivalDate },
-          },
-        }
+    const excludeReservationId = typeof req.query.excludeReservationId === "string" ? req.query.excludeReservationId : undefined;
+    const conflictingReservationWhere = hasDateRange
+      ? roomBookingOverlap(user.locationId, arrivalDate, departureDate, excludeReservationId)
       : { id: "__no_date_range__" };
     const [rooms, total] = await Promise.all([
       prisma.room.findMany({
@@ -280,14 +280,22 @@ export const updateRoomStatus = async (req: Request, res: Response) => {
     return;
   }
   try {
-    const result = await prisma.room.updateMany({
-      where: {
-        id: String(req.params.id),
-        locationId,
-        status: { in: ["available", "maintenance"] },
-        reservationLines: { none: { status: "checked_in" } },
-      },
-      data: { status: status.data },
+    const result = await prisma.$transaction(async tx => {
+      const updated = await tx.room.updateMany({
+        where: {
+          id: String(req.params.id),
+          locationId,
+          status: { in: ["available", "maintenance"] },
+          reservationLines: { none: { status: "checked_in" } },
+        },
+        data: { status: status.data },
+      });
+      if (updated.count) {
+        const room = await tx.room.findUniqueOrThrow({ where: { id: String(req.params.id), locationId } });
+        const action = status.data === "maintenance" ? "Room marked under maintenance" : "Room marked available";
+        await recordActivity(tx, req.user!, action, "Room", room.id, room.roomNumber, [room.id]);
+      }
+      return updated;
     });
     if (!result.count) {
       res.status(409).json({ message: "Only available rooms or rooms under maintenance can be updated here." });
@@ -344,17 +352,20 @@ export const editRoom = async (req: Request, res: Response) => {
       res.status(400).json({ message: "Room not found" });
       return;
     }
-    await prisma.room.update({
-      where: {
-        id: id.toString(),
-        locationId: user.locationId,
-      },
-      data: {
-        roomNumber: roomNumber,
-        roomTypeId,
-        floor,
-        status,
-      },
+    await prisma.$transaction(async tx => {
+      const saved = await tx.room.update({
+        where: {
+          id: id.toString(),
+          locationId: user.locationId,
+        },
+        data: {
+          roomNumber: roomNumber,
+          roomTypeId,
+          floor,
+          status,
+        },
+      });
+      await recordActivity(tx, user, "Room edited", "Room", saved.id, saved.roomNumber, [saved.id]);
     });
     res.status(200).json({ message: "Room updated successfully" });
   } catch (error) {

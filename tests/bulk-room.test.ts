@@ -9,15 +9,16 @@ function database(existing: string[] = []) {
   const calls: any = { writes: [], committed: false };
   const tx: any = {
     roomType: { findFirst: async (args: any) => { calls.typeWhere = args.where; return { id: "deluxe" }; } },
+    activityLog: { create: async (args: any) => { calls.activity = args.data; } },
     room: {
-      findMany: async (args: any) => { calls.conflictWhere = args.where; return existing.map((roomNumber) => ({ roomNumber })); },
+      findMany: async (args: any) => { calls.conflictWhere = args.where; return args.select.id ? args.where.roomNumber.in.map((id: string) => ({ id })) : existing.map((roomNumber) => ({ roomNumber })); },
       createMany: async (args: any) => { calls.writes.push(args); return { count: args.data.length }; },
     },
   };
   const db = { $transaction: async (callback: any) => { const result = await callback(tx); calls.committed = true; return result; } } as unknown as PrismaClient;
   return { db, tx, calls };
 }
-async function invoke(db: PrismaClient, body: unknown = payload, user: unknown = { id: "staff", locationId: "hotel-a" }) {
+async function invoke(db: PrismaClient, body: unknown = payload, user: unknown = { id: "staff", name: "Staff", locationId: "hotel-a" }) {
   const res = { code: 200, body: undefined as any, status(code: number) { this.code = code; return this; }, json(value: unknown) { this.body = value; return this; } };
   await bulkRoomHandler(db)({ body, user } as Request, res as unknown as Response);
   return res;
@@ -31,6 +32,9 @@ test("101–108 creates eight rooms with the selected hotel, type, floor and sta
   assert.deepEqual(calls.typeWhere, { id: "deluxe", locationId: "hotel-a" });
   assert.equal(calls.conflictWhere.locationId, "hotel-a"); assert.equal(calls.committed, true);
   assert.equal(calls.writes[0].skipDuplicates, undefined);
+  assert.equal(calls.activity.actorId, "staff");
+  assert.equal(calls.activity.action, "Rooms created in bulk");
+  assert.deepEqual(calls.activity.rooms.create.map((room: { roomId: string }) => room.roomId), rooms.map((room: { roomNumber: string }) => room.roomNumber));
 });
 test("existing numbers reject the batch without any writes", async () => {
   const { db, calls } = database(["103", "106"]); const result = await invoke(db);

@@ -1,3 +1,4 @@
+import { recordActivity } from "../lib/activity-log.js";
 import { Response, Request } from "express";
 import { z } from "zod";
 import { PrismaClient } from "../generated/prisma/client.js";
@@ -68,16 +69,19 @@ export const createRoomType = async (req: Request, res: Response) => {
       res.status(409).json({ message: "Room type already exists " });
       return;
     }
-    await prisma.roomType.create({
-      data: {
-        locationId: user.locationId,
-        name,
-        pricePerNight,
-        maxAdults,
-        maxChildren,
-        maxOccupancy,
-        description,
-      },
+    await prisma.$transaction(async tx => {
+      const saved = await tx.roomType.create({
+        data: {
+          locationId: user.locationId,
+          name,
+          pricePerNight,
+          maxAdults,
+          maxChildren,
+          maxOccupancy,
+          description,
+        },
+      });
+      await recordActivity(tx, user, "Room type created", "Room type", saved.id, saved.name);
     });
     res.status(200).json({ message: "Created room type successfully" });
   } catch (error) {
@@ -255,19 +259,22 @@ export const editRoomType = async (req: Request, res: Response) => {
       res.status(400).json({ message: "Room not found" });
       return;
     }
-    await prisma.roomType.update({
-      where: {
-        id: id.toString(),
-        locationId: user.locationId,
-      },
-      data: {
-        name,
-        pricePerNight,
-        description,
-        maxAdults,
-        maxChildren,
-        maxOccupancy,
-      },
+    await prisma.$transaction(async tx => {
+      const saved = await tx.roomType.update({
+        where: {
+          id: id.toString(),
+          locationId: user.locationId,
+        },
+        data: {
+          name,
+          pricePerNight,
+          description,
+          maxAdults,
+          maxChildren,
+          maxOccupancy,
+        },
+      });
+      await recordActivity(tx, user, "Room type edited", "Room type", saved.id, saved.name);
     });
     res.status(200).json({ message: "Room type updated successfully" });
   } catch (error) {

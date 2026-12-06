@@ -1,3 +1,4 @@
+import { recordActivity } from "../../lib/activity-log.js";
 import { Router } from "express";
 import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
@@ -62,28 +63,41 @@ router.get("/options", requirePermission("products:view"), handle(async (req, re
 for (const kind of ["categories", "units"] as const) {
   const categorySchema = z.object({ name }).strict();
   const unitSchema = z.object({ name, symbol: z.string().trim().min(1).max(30) }).strict();
+  const subject = kind === "units" ? "Product unit" : "Product category";
   const canManage = requirePermission("products:manage");
   router.post(`/${kind}`, canManage, handle(async (req, res, locationId) => {
     if (!req.allDepartments) { res.sendStatus(403); return; }
-    const item = kind === "units"
-      ? await db.productUnit.create({ data: { locationId, ...unitSchema.parse(req.body) } })
-      : await db.productCategory.create({ data: { locationId, ...categorySchema.parse(req.body) } });
+    const item = await db.$transaction(async tx => {
+      const item = kind === "units"
+        ? await tx.productUnit.create({ data: { locationId, ...unitSchema.parse(req.body) } })
+        : await tx.productCategory.create({ data: { locationId, ...categorySchema.parse(req.body) } });
+      await recordActivity(tx, req.user!, `${subject} created`, subject, item.id, item.name);
+      return item;
+    });
     res.status(201).json(item);
   }));
   router.patch(`/${kind}/:id`, canManage, handle(async (req, res, locationId) => {
     if (!req.allDepartments) { res.sendStatus(403); return; }
     const where = { id: String(req.params.id), locationId };
-    const result = kind === "units"
-      ? await db.productUnit.updateMany({ where, data: unitSchema.parse(req.body) })
-      : await db.productCategory.updateMany({ where, data: categorySchema.parse(req.body) });
+    const result = await db.$transaction(async tx => {
+      const result = kind === "units"
+        ? await tx.productUnit.updateMany({ where, data: unitSchema.parse(req.body) })
+        : await tx.productCategory.updateMany({ where, data: categorySchema.parse(req.body) });
+      if (result.count) await recordActivity(tx, req.user!, `${subject} edited`, subject, where.id);
+      return result;
+    });
     res.sendStatus(result.count ? 204 : 404);
   }));
   router.delete(`/${kind}/:id`, canManage, handle(async (req, res, locationId) => {
     if (!req.allDepartments) { res.sendStatus(403); return; }
     const where = { id: String(req.params.id), locationId };
-    const result = kind === "units"
-      ? await db.productUnit.deleteMany({ where })
-      : await db.productCategory.deleteMany({ where });
+    const result = await db.$transaction(async tx => {
+      const result = kind === "units"
+        ? await tx.productUnit.deleteMany({ where })
+        : await tx.productCategory.deleteMany({ where });
+      if (result.count) await recordActivity(tx, req.user!, `${subject} deleted`, subject, where.id);
+      return result;
+    });
     res.sendStatus(result.count ? 204 : 404);
   }));
 }
@@ -239,6 +253,7 @@ router.post("/adjustments", requirePermission("products:manage"), handle(async (
         userId: req.user!.id, type: "adjustment", reason: input.reason, referenceId: memo.id,
       });
     }
+    await recordActivity(tx, req.user!, original ? "Stock adjustment edited" : "Stock adjustment created", "Stock adjustment", memo.id, memo.memoNumber);
     return memo;
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   if (!result) { res.status(409).json({ message: "Stock changed or a line is unavailable. Reload the stock balances and review the memo." }); return; }
@@ -253,6 +268,7 @@ router.delete("/adjustments/:id", requirePermission("products:manage"), handle(a
       await tx.$queryRaw`SELECT id FROM Product WHERE id = ${id} AND locationId = ${locationId} FOR UPDATE`;
     }
     await reverseMemo(tx, memo.id, req.user!.id, "adjustment_deleted");
+    await recordActivity(tx, req.user!, "Stock adjustment deleted", "Stock adjustment", memo.id, memo.memoNumber);
     return true;
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   if (!result) { res.status(404).json({ message: "Adjustment not found" }); return; }
@@ -345,6 +361,7 @@ function saveProduct(edit: boolean) {
           reason: edit ? "Opening quantity corrected from product edit" : "Opening inventory", userId: req.user!.id,
         });
       }
+      await recordActivity(tx, req.user!, edit ? "Product edited" : "Product created", "Product", saved.id, saved.sku);
       return saved.id;
     });
     if (typeof result === "number") {
@@ -362,9 +379,13 @@ router.patch("/:id/disable", requirePermission("products:manage"), handle(async 
   const id = String(req.params.id);
   const product = await db.product.findFirst({ where: { id, locationId, disabledAt: null } });
   if (!product) { res.sendStatus(404); return; }
-  const result = await db.product.updateMany({
-    where: { id, locationId, disabledAt: null, sku: product.sku },
-    data: { disabledAt: new Date(), archivedSku: product.sku, sku: `DISABLED-${randomUUID()}` },
+  const result = await db.$transaction(async tx => {
+    const updated = await tx.product.updateMany({
+      where: { id, locationId, disabledAt: null, sku: product.sku },
+      data: { disabledAt: new Date(), archivedSku: product.sku, sku: `DISABLED-${randomUUID()}` },
+    });
+    if (updated.count) await recordActivity(tx, req.user!, "Product disabled", "Product", id, product.sku);
+    return updated;
   });
   res.sendStatus(result.count ? 204 : 409);
 }));
@@ -425,9 +446,11 @@ router.post("/:id/stock", requirePermission("products:manage"), handle(async (re
     }) : null;
     if (input.type === "transfer" && (!destination || destination.departmentId === source.departmentId)) return "Choose a different accessible destination";
     if (input.type === "purchase" && input.costPrice === undefined) return "Enter the purchase unit cost";
+    let reference = input.referenceId;
     if (input.type === "adjustment") {
+      reference = await nextMemoNumber(tx, locationId, movement.stockDate);
       const memo = await tx.productStockAdjustment.create({ data: {
-        memo: { create: { effectiveDate: movement.stockDate, memoNumber: await nextMemoNumber(tx, locationId, movement.stockDate) } },
+        memo: { create: { effectiveDate: movement.stockDate, memoNumber: reference } },
         inventory: { connect: { productId_departmentId: { productId, departmentId: source.departmentId } } },
         previousQuantity: source.quantity,
         newQuantity: source.quantity.plus(delta), reason: input.reason, userId: req.user!.id,
@@ -442,6 +465,8 @@ router.post("/:id/stock", requirePermission("products:manage"), handle(async (re
     if (destination) for (const part of parts) await moveStock(tx, {
       ...movement, departmentId: destination.departmentId, delta: part.quantity, costPrice: part.costPrice, expiryDate: part.expiryDate,
     });
+    const actions = { adjustment: "Stock adjustment created", purchase: "Stock purchase recorded", transfer: "Stock transferred" };
+    await recordActivity(tx, req.user!, actions[input.type], input.type === "adjustment" ? "Stock adjustment" : "Product", input.type === "adjustment" ? movement.referenceId : productId, reference);
     return null;
   });
   if (result) { res.status(400).json({ message: result }); return; }

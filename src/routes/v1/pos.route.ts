@@ -1,3 +1,4 @@
+import { recordActivity } from "../../lib/activity-log.js";
 import { requireHotelSubscription } from "../../middleware/hotel-subscription.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -63,7 +64,11 @@ router.post("/register/open", requireHotelSubscription, handle(async (req, res, 
   if (!context.register) {
     const activeKey = keyFor(locationId, userId);
     try {
-      context.register = await db.posRegister.create({ data: { activeKey, locationId, userId } });
+      context.register = await db.$transaction(async tx => {
+        const register = await tx.posRegister.create({ data: { activeKey, locationId, userId } });
+        await recordActivity(tx, req.user!, "Register opened", "POS register", register.id);
+        return register;
+      });
     } catch (err) {
       if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2002") throw err;
       context.register = await db.posRegister.findUnique({ where: { activeKey } });
@@ -93,13 +98,14 @@ router.get("/kitchen/:departmentId", handle(async (req, res, locationId) => {
   }));
 }));
 
-router.post("/register/close", handle(async (_req, res, locationId, userId) => {
+router.post("/register/close", handle(async (req, res, locationId, userId) => {
   const key = keyFor(locationId, userId);
   await db.$transaction(async tx => {
     const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM PosRegister WHERE activeKey = ${key} FOR UPDATE`;
     if (!rows.length) return;
     if (await tx.posOrder.count({ where: { registerId: rows[0].id, status: "held" } })) throw new PosError("Complete your held orders before closing the register.");
     await tx.posRegister.update({ where: { id: rows[0].id }, data: { activeKey: null, closedAt: new Date() } });
+    await recordActivity(tx, req.user!, "Register closed", "POS register", rows[0].id);
   });
   res.sendStatus(204);
 }));
@@ -246,7 +252,9 @@ router.delete("/orders/:orderId", handle(async (req, res, locationId, userId) =>
     if (!order || order.register.locationId !== locationId || order.status !== "held") throw new PosError("Only an open held receipt can be removed.", 409);
     const department = await tx.department.findFirst({ where: { ...scope(req, locationId), id: order.departmentId }, select: { managesTables: true } });
     if (!department || (!department.managesTables && order.register.userId !== userId)) throw new PosError("Held receipt not found.", 404);
-    return tx.posOrder.update({ where: { id }, data: { status: "cancelled", activeTableId: null, version: { increment: 1 } } });
+    const cancelledOrder = await tx.posOrder.update({ where: { id }, data: { status: "cancelled", activeTableId: null, version: { increment: 1 } } });
+    await recordActivity(tx, req.user!, "Held sale cancelled", "Sale", id, order.receiptNumber);
+    return cancelledOrder;
   });
   res.json(cancelled);
 }));
@@ -379,6 +387,8 @@ router.post("/orders", requireHotelSubscription, handle(async (req, res, locatio
         type: "sale", reason: receiptNumber!, userId, referenceId: saved.id,
       });
     }
+    const action = paid ? "Sale completed" : input.action === "kitchen" ? "Sale sent to kitchen" : existing ? "Held sale updated" : "Sale held";
+    await recordActivity(tx, req.user!, action, "Sale", saved.id, saved.receiptNumber);
     return saved;
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 15000 });
   res.json(order);

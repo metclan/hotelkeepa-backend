@@ -852,3 +852,28 @@ model UserDepartment {
   @@index([userId, locationId])
   @@index([departmentId, locationId])
 }
+
+model ActivityLog {
+  id         String   @id @default(uuid())
+  locationId String
+  actorId    String
+  actorName  String
+  occurredAt DateTime @default(now())
+  action     String
+  subject    String
+  subjectId  String
+  reference  String?
+  rooms      ActivityLogRoom[]
+
+  @@index([locationId, occurredAt, id])
+  @@index([locationId, action, occurredAt])
+}
+
+model ActivityLogRoom {
+  activityId String
+  roomId     String
+  activity   ActivityLog @relation(fields: [activityId], references: [id], onDelete: Cascade)
+
+  @@id([activityId, roomId])
+  @@index([roomId, activityId])
+}

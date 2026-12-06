@@ -203,6 +203,7 @@ export const permissionGroups: PermissionGroup = [
         name: "View Occupancy Reports",
         code: "reports:view:occupancy",
       },
+      { name: "View Activity Log", code: "reports:view:activity" },
     ],
   },
 ];

@@ -1,3 +1,4 @@
+import { markExpiredBookings } from "../lib/booking-no-show.js";
 import { Request, Response } from "express";
 import { Prisma, PrismaClient } from "../generated/prisma/client.js";
 import { sendTelegramError } from "../utils/telegram.js";
@@ -17,6 +18,7 @@ export const fetchDashboardOverview = async (req: Request, res: Response) => {
     const hotel = await prisma.location.findUnique({ where: { id: locationId }, select: { timezone: true } });
     const timezone = hotel?.timezone ?? "Africa/Lagos";
     const now = new Date();
+    await markExpiredBookings(prisma, locationId, now);
     const { start, end } = hotelDayRange(now, timezone);
     const today = { gte: start, lt: end };
     const dateKey = (date: Date) => new Intl.DateTimeFormat("sv-SE", { timeZone: timezone }).format(date);
@@ -171,6 +173,7 @@ function reservationReport(includeBookingDetails: boolean) {
     }
     const { page, limit, search } = parsed.data;
     try {
+      if (includeBookingDetails) await markExpiredBookings(prisma, locationId);
       const where: Prisma.ReservationWhereInput = {
         locationId,
         ...(search && { OR: [
