@@ -781,6 +781,7 @@ export const editBookingHandler = (db: PrismaClient) => async (req: Request, res
       if (stay && stayChanged) {
         const now = new Date();
         if (arrival >= departure) return fail(400, "Departure must be after arrival.");
+        const rescheduledToFuture = datesChanged && arrival > now;
         const { timezone, hotelDayStart } = booking.location;
 
         const roomLocks = await lockBookingRooms(tx, user.locationId, [...new Set([...originalRooms, ...roomIds])]);
@@ -789,7 +790,9 @@ export const editBookingHandler = (db: PrismaClient) => async (req: Request, res
         const removedLines = booking.reservationLines.filter(line => !roomIds.includes(line.roomId));
         const addedRooms = stay.rooms.filter(room => !linesByRoom.has(room.roomId));
         const replacements = new Map(addedRooms.map((room, index) => [room.roomId, removedLines[index]]));
-        const transferredOccupancy = addedRooms.filter(room => replacements.get(room.roomId)?.status === "checked_in");
+        const transferredOccupancy = rescheduledToFuture
+          ? []
+          : addedRooms.filter(room => replacements.get(room.roomId)?.status === "checked_in");
         const occupiedTargets = new Set(transferredOccupancy.map(room => room.roomId));
         const conflictSelect = { roomId: true, room: { select: { roomNumber: true } } } as const;
         const conflicts = datesChanged || assignmentChanged ? await tx.reservationLine.findMany({
@@ -799,6 +802,7 @@ export const editBookingHandler = (db: PrismaClient) => async (req: Request, res
               ...addedRooms.flatMap(room => {
                 const previous = replacements.get(room.roomId);
                 if (!previous || (previous.status !== "checked_in" && previous.status !== "checked_out")) return [];
+                if (rescheduledToFuture && previous.status === "checked_in") return [];
                 const actualStart = previous.checkInDate ?? booking.arrivalDate;
                 const actualEnd = previous.status === "checked_in" && now > departure
                   ? now : previous.checkOutDate ?? departure;
@@ -814,7 +818,9 @@ export const editBookingHandler = (db: PrismaClient) => async (req: Request, res
         const maintenance = datesChanged || assignmentChanged ? roomLocks.filter(room => {
           if (!roomIds.includes(room.id) || room.status !== "maintenance") return false;
           const line = linesByRoom.get(room.id) ?? replacements.get(room.id);
-          return occupiedTargets.has(room.id) || (departure > now && (!line || line.status === "reserved" || line.status === "no_show" || line.status === null));
+          const needsReservation = !line || line.status === "reserved" || line.status === "no_show" ||
+            line.status === null || (rescheduledToFuture && line.status === "checked_in");
+          return occupiedTargets.has(room.id) || (departure > now && needsReservation);
         }) : [];
         if (maintenance.length || conflicts.length) {
           const numbers = [...new Set(conflicts.map(line => line.room.roomNumber))];
@@ -863,15 +869,19 @@ export const editBookingHandler = (db: PrismaClient) => async (req: Request, res
           const guests = { numberOfAdults: room.adults, numberOfChildren: room.children };
           const previous = existing ?? replacements.get(room.roomId);
           if (previous) {
+            const resetCheckIn = rescheduledToFuture && previous.status === "checked_in";
             const rescheduledNoShow = datesChanged && departure > now && previous.status === "no_show" && !previous.checkInDate;
-            if (roomsChanged || rescheduledNoShow) {
+            if (roomsChanged || resetCheckIn || rescheduledNoShow) {
               await tx.reservationLine.update({ where: { id: previous.id }, data: {
-                ...guests, roomId: room.roomId, pricePerNight, ...(rescheduledNoShow ? { status: "reserved" } : {}),
+                ...guests, roomId: room.roomId, pricePerNight,
+                ...(resetCheckIn || rescheduledNoShow ? { status: "reserved" } : {}),
+                ...(resetCheckIn ? { checkInDate: null, checkOutDate: null } : {}),
               } });
             }
           } else await tx.reservationLine.create({ data: { reservationId: id, roomId: room.roomId, pricePerNight, ...guests } });
         }
-        const vacatedRooms = removedLines.filter(line => line.status === "checked_in").map(line => line.roomId);
+        const vacatedRooms = (rescheduledToFuture ? booking.reservationLines : removedLines)
+          .filter(line => line.status === "checked_in").map(line => line.roomId);
         if (vacatedRooms.length) await tx.room.updateMany({
           where: { id: { in: vacatedRooms }, locationId: user.locationId, status: "occupied", reservationLines: { none: { status: "checked_in" } } },
           data: { status: "maintenance" },
