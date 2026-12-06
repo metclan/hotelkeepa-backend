@@ -95,6 +95,26 @@ export const updateCustomerHandler = (db: PrismaClient) => async (req: Request, 
 
 export const updateCustomer = updateCustomerHandler(prisma);
 
+export const deleteCustomer = async (req: Request, res: Response) => {
+  const user = req.user;
+  if (!user?.locationId) { res.sendStatus(403); return; }
+  try {
+    const customer = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM Location WHERE id = ${user.locationId} FOR UPDATE`;
+      const existing = await tx.customer.findFirst({ where: { id: String(req.params.id), locationId: user.locationId, businessId: user.businessId, isDeleted: false }, select: { id: true } });
+      if (!existing) return false;
+      await tx.customer.update({ where: { id: existing.id }, data: { isDeleted: true } });
+      await recordActivity(tx, user, "Guest soft deleted", "Guest", existing.id);
+      return true;
+    });
+    if (!customer) { res.status(404).json({ message: "Guest not found." }); return; }
+    res.sendStatus(204);
+  } catch (error) {
+    console.error("Could not delete guest", error instanceof Error ? error.name : "Unknown error");
+    res.status(500).json({ message: "Could not delete guest." });
+  }
+};
+
 const customerPaginationSchema = z.object({
   limit: z
     .string()
@@ -193,6 +213,8 @@ export const fetchCustomers = async (req: Request, res: Response) => {
     // Fetch the room
     const where: any = {
       locationId: user.locationId,
+      businessId: user.businessId,
+      isDeleted: false,
       ...(isWalking ? { isWalking: isWalking === "true" } : {}),
     };
     if (search) {

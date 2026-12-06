@@ -5,6 +5,7 @@ import { markExpiredBookings } from "../lib/booking-no-show.js";
 
 const db = new PrismaClient();
 const profilePages = z.object({
+  tab: z.enum(["summary", "reservations", "sales", "payments"]).default("summary"),
   bookingPage: z.coerce.number().int().min(1).max(100000).default(1),
   salesPage: z.coerce.number().int().min(1).max(100000).default(1),
 });
@@ -25,7 +26,7 @@ export const guestProfileHandler = (database: PrismaClient) => async (req: Reque
   if (!user?.locationId) { res.sendStatus(403); return; }
   const pages = profilePages.safeParse(req.query);
   if (!pages.success) { res.status(400).json({ message: "Invalid activity page." }); return; }
-  const { bookingPage, salesPage } = pages.data;
+  const { bookingPage, salesPage, tab } = pages.data;
   const customerId = String(req.params.id);
   const { locationId, businessId } = user;
   const isAdmin = Boolean(user.isOwner || req.locationAdmin);
@@ -41,7 +42,7 @@ export const guestProfileHandler = (database: PrismaClient) => async (req: Reque
   if (canViewBookings) await markExpiredBookings(database, locationId, new Date(), { customerId });
 
   const data = await database.$transaction(async tx => {
-    const bookings = canViewBookings ? await tx.reservation.findMany({
+    const bookings = canViewBookings && tab === "reservations" ? await tx.reservation.findMany({
       where: { customerId, locationId },
       orderBy: [{ reservationDate: "desc" }, { id: "desc" }],
       skip: (bookingPage - 1) * pageSize, take: pageSize,
@@ -75,7 +76,7 @@ export const guestProfileHandler = (database: PrismaClient) => async (req: Reque
       customerId, status: "paid", register: { locationId, ...(isAdmin ? {} : { userId: user.id }) },
       ...(accessibleDepartments ? { departmentId: { in: accessibleDepartments.map(department => department.id) } } : {}),
     } satisfies Prisma.PosOrderWhereInput;
-    const sales = canViewSales ? await tx.posOrder.findMany({
+    const sales = canViewSales && tab === "sales" ? await tx.posOrder.findMany({
       where: salesWhere,
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       skip: (salesPage - 1) * pageSize, take: pageSize,
@@ -87,6 +88,14 @@ export const guestProfileHandler = (database: PrismaClient) => async (req: Reque
       select: { id: true, name: true },
     }) : [];
     const departmentNames = new Map(departments.map(department => [department.id, department.name]));
+    const guestReservationIds = tab === "payments" && canViewBookings ? (await tx.reservation.findMany({ where: { locationId, customerId }, select: { id: true } })).map(row => row.id) : [];
+    const payments = guestReservationIds.length ? await tx.payment.findMany({
+      where: { locationId, allocations: { some: { transactionType: "reservation", transactionId: { in: guestReservationIds } } } },
+      orderBy: [{ paymentDate: "desc" }, { id: "desc" }], skip: (bookingPage - 1) * pageSize, take: pageSize,
+      select: { id: true, direction: true, amount: true, paymentDate: true, reference: true, notes: true,
+        paymentMethods: { select: { amount: true, customLabels: { select: { label: true } } } },
+        allocations: { where: { transactionType: "reservation", transactionId: { in: guestReservationIds } }, select: { amountApplied: true, transactionId: true } } },
+    }) : null;
 
     return {
       customer, pageSize,
@@ -103,6 +112,7 @@ export const guestProfileHandler = (database: PrismaClient) => async (req: Reque
       }) ?? null,
       bookingCount: Number(bookingSummary?.count ?? 0),
       sales: sales?.map(sale => ({ ...sale, departmentName: departmentNames.get(sale.departmentId) ?? null })) ?? null,
+      payments,
       saleCount: salesSummary?._count._all ?? 0,
       salesLimited: canViewSales && !isAdmin,
     };
