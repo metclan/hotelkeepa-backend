@@ -5,14 +5,14 @@ export async function markExpiredBookings(
   db: PrismaClient,
   locationId: string,
   now = new Date(),
-  scope: { reservationId?: string; roomId?: string } = {},
+  scope: { reservationId?: string; roomId?: string; customerId?: string } = {},
 ) {
   if (!locationId) return;
   const where: Prisma.ReservationLineWhereInput = {
     OR: [{ status: "reserved" }, { status: null }],
     checkInDate: null,
     roomId: scope.roomId,
-    reservation: { id: scope.reservationId, locationId, departureDate: { lte: now } },
+    reservation: { id: scope.reservationId, customerId: scope.customerId, locationId, departureDate: { lte: now } },
   };
   const expired = await db.reservationLine.findMany({
     where,

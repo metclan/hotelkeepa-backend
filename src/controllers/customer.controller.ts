@@ -1,3 +1,5 @@
+import { recordActivity } from "../lib/activity-log.js";
+import { guestDetailsSelect } from "./guest-profile.controller.js";
 import { z } from "zod";
 import { Request, Response } from "express";
 import { PrismaClient } from "../generated/prisma/client.js";
@@ -45,6 +47,54 @@ export const customerSchema = z.object({
   occupation: optionalTrimmedString,
 });
 
+const editCustomerSchema = customerSchema.extend({
+  gender: z.enum(GENDERS).nullable().optional(),
+  updatedAt: z.iso.datetime().optional(),
+});
+
+export const updateCustomerHandler = (db: PrismaClient) => async (req: Request, res: Response) => {
+  const user = req.user;
+  if (!user?.locationId) { res.sendStatus(403); return; }
+  const parsed = editCustomerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Check the guest details." });
+    return;
+  }
+  const id = String(req.params.id);
+  const { locationId, businessId } = user;
+  const { firstName, lastName, phone, isWalking, email, dateOfBirth, address, gender, idType, idNumber, nationality, occupation, updatedAt } = parsed.data;
+  const scope = { locationId, businessId };
+  try {
+    const result = await db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM Location WHERE id = ${locationId} FOR UPDATE`;
+      const existing = await tx.customer.findFirst({ where: { ...scope, id, isDeleted: false }, select: { id: true, phone: true, updatedAt: true } });
+      if (!existing) return { status: 404, body: { message: "Guest not found." } };
+      if (updatedAt && existing.updatedAt.toISOString() !== updatedAt) return { status: 409, body: { message: "This guest was edited. Reload the profile before saving." } };
+      if (phone !== existing.phone && await tx.customer.findFirst({ where: { ...scope, phone, id: { not: id } } })) {
+        return { status: 409, body: { message: "Another guest already uses this phone number." } };
+      }
+      const customer = await tx.customer.update({
+        where: { id, ...scope, isDeleted: false },
+        data: {
+          firstName, lastName: lastName ?? null, phone, isWalking, email: email ?? null,
+          dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : null, address: address ?? null,
+          gender: gender ?? null, idType: idType ?? null, idNumber: idNumber ?? null,
+          nationality: nationality ?? null, occupation: occupation ?? null,
+        },
+        select: guestDetailsSelect,
+      });
+      await recordActivity(tx, user, "Guest details edited", "Guest", customer.id);
+      return { status: 200, body: { customer } };
+    });
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error("Could not update guest", error instanceof Error ? error.name : "Unknown error");
+    res.status(500).json({ message: "Could not update guest details." });
+  }
+};
+
+export const updateCustomer = updateCustomerHandler(prisma);
+
 const customerPaginationSchema = z.object({
   limit: z
     .string()
@@ -90,49 +140,26 @@ export const createCustomer = async (req: Request, res: Response) => {
       occupation,
       isWalking,
     } = result.data;
-    // Ensure no other customer has same phone number
-    const alreadyExists = await prisma.customer.findFirst({
-      where: { phone, businessId: user.businessId, locationId: user.locationId },
+    const customer = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM Location WHERE id = ${user.locationId} FOR UPDATE`;
+      const alreadyExists = await tx.customer.findFirst({
+        where: { phone, businessId: user.businessId, locationId: user.locationId },
+      });
+      if (alreadyExists) return null;
+      const saved = await tx.customer.create({
+        data: {
+          locationId: user.locationId, businessId: user.businessId, firstName, lastName, phone,
+          isWalking, email, dateOfBirth, address, gender, idType, idNumber, nationality, occupation,
+        },
+        select: guestDetailsSelect,
+      });
+      await recordActivity(tx, user, "Guest created", "Guest", saved.id);
+      return saved;
     });
-    if (alreadyExists) {
-      res
-        .status(409)
-        .json({ message: "customer already exists with this phone number " });
+    if (!customer) {
+      res.status(409).json({ message: "A guest already uses this phone number." });
       return;
     }
-    const customer = await prisma.customer.create({
-      data: {
-        locationId: user.locationId,
-        businessId: user.businessId,
-        firstName,
-        lastName,
-        phone,
-        isWalking,
-        email,
-        dateOfBirth,
-        address,
-        gender,
-        idType,
-        idNumber,
-        nationality,
-        occupation,
-      },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        phone: true,
-        isWalking: true,
-        email: true,
-        dateOfBirth: true,
-        address: true,
-        gender: true,
-        idType: true,
-        idNumber: true,
-        nationality: true,
-        occupation: true,
-      },
-    });
     res.status(201).json({ customer });
   } catch (error) {
     sendTelegramError(
@@ -188,6 +215,7 @@ export const fetchCustomers = async (req: Request, res: Response) => {
           email: true,
           address: true,
           dateOfBirth: true,
+          gender: true, idType: true, idNumber: true, nationality: true, occupation: true,
         },
         skip,
         take: limit,

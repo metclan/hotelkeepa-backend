@@ -9,7 +9,7 @@ type Permission = {
   code: string;
 };
 export const hiddenPermissionCodes = [
-  "rooms:delete", "room:types:delete", "guests:edit", "guests:delete", "users:delete", "users:invite",
+  "rooms:delete", "room:types:delete", "guests:delete", "users:delete", "users:invite",
 ];
 export const permissionGroups: PermissionGroup = [
   { name: "Point of Sale", code: "pos", description: "Operate the sales register", permissions: [{ name: "Use Point of Sale", code: "sales:pos" }] },
