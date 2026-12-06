@@ -1,4 +1,4 @@
-import { lockBookingRooms, roomBookingOverlap } from "../lib/reservation-availability.js";
+import { currentCheckedInStay, lockBookingRooms, roomBookingOverlap } from "../lib/reservation-availability.js";
 import { markExpiredBookings } from "../lib/booking-no-show.js";
 import { recordActivity } from "../lib/activity-log.js";
 import { z } from "zod";
@@ -548,12 +548,13 @@ export const fetchCurrentRoomReservation = async (req: Request, res: Response) =
   }
 
   try {
+    const currentStay = currentCheckedInStay(new Date());
     const line = await prisma.reservationLine.findFirst({
       where: {
+        ...currentStay,
         roomId: String(req.params.roomId),
-        status: "checked_in",
         room: { locationId, status: "occupied" },
-        reservation: { locationId },
+        reservation: { ...currentStay.reservation, locationId },
       },
       orderBy: [{ checkInDate: "desc" }, { createdAt: "desc" }, { id: "asc" }],
       select: { reservationId: true },

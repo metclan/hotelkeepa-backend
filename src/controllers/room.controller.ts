@@ -1,8 +1,8 @@
-import { roomBookingOverlap } from "../lib/reservation-availability.js";
+import { currentCheckedInStay, roomBookingOverlap } from "../lib/reservation-availability.js";
 import { recordActivity } from "../lib/activity-log.js";
 import { Response, Request } from "express";
 import { z } from "zod";
-import { PrismaClient } from "../generated/prisma/client.js";
+import { Prisma, PrismaClient } from "../generated/prisma/client.js";
 import { sendTelegramError } from "../utils/telegram.js";
 
 export const ROOM_STATUSES = [
@@ -104,6 +104,8 @@ export const fetchRooms = async (req: Request, res: Response) => {
     const arrivalDate = typeof req.query.arrivalDate === "string" ? new Date(req.query.arrivalDate) : null;
     const departureDate = typeof req.query.departureDate === "string" ? new Date(req.query.departureDate) : null;
     const hasDateRange = arrivalDate && departureDate;
+    const live = req.query.view === "live" && !hasDateRange;
+    const currentStay = currentCheckedInStay(new Date());
     if (
       (arrivalDate && !departureDate) ||
       (!arrivalDate && departureDate) ||
@@ -118,7 +120,7 @@ export const fetchRooms = async (req: Request, res: Response) => {
     }
     const skip = (page - 1) * limit;
     // Fetch the room
-    const where: any = {
+    const where: Prisma.RoomWhereInput = {
       locationId: user.locationId,
     };
     if (search) {
@@ -132,7 +134,25 @@ export const fetchRooms = async (req: Request, res: Response) => {
       ];
     }
     if (roomTypeId) where.roomTypeId = { in: roomTypeId.split(",").filter(Boolean) };
-    if (status) where.status = { in: status.split(",").filter(Boolean) };
+    if (status) {
+      const statuses = status.split(",").filter((value): value is typeof ROOM_STATUSES[number] =>
+        ROOM_STATUSES.some(roomStatus => roomStatus === value),
+      );
+      if (live) {
+        where.AND = [{
+          OR: statuses.map((value): Prisma.RoomWhereInput => {
+            if (value === "occupied") return { status: value, reservationLines: { some: currentStay } };
+            if (value === "available") return {
+              OR: [
+                { status: value },
+                { status: "occupied", reservationLines: { none: currentStay } },
+              ],
+            };
+            return { status: value };
+          }),
+        }];
+      } else where.status = { in: statuses };
+    }
 
     const excludeReservationId = typeof req.query.excludeReservationId === "string" ? req.query.excludeReservationId : undefined;
     const conflictingReservationWhere = hasDateRange
@@ -157,7 +177,7 @@ export const fetchRooms = async (req: Request, res: Response) => {
             },
           },
           reservationLines: {
-            where: conflictingReservationWhere,
+            where: live ? currentStay : conflictingReservationWhere,
             select: { status: true },
           },
         },
@@ -170,6 +190,9 @@ export const fetchRooms = async (req: Request, res: Response) => {
     res.status(200).json({
       data: rooms.map(({ reservationLines, ...room }) => {
         const hasCheckedInConflict = reservationLines.some((line) => line.status === "checked_in");
+        const roomStatus = live && room.status === "occupied" && !hasCheckedInConflict
+          ? "available"
+          : room.status;
         const availabilityStatus = room.status === "maintenance"
           ? "maintenance"
           : hasCheckedInConflict
@@ -178,7 +201,7 @@ export const fetchRooms = async (req: Request, res: Response) => {
               ? "reserved"
               : "available";
 
-        return { ...room, availabilityStatus };
+        return { ...room, status: roomStatus, availabilityStatus };
       }),
       pagination: {
         limit,

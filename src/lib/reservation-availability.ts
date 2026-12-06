@@ -1,5 +1,13 @@
 import { Prisma } from "../generated/prisma/client.js";
 
+export function currentCheckedInStay(now: Date) {
+  return {
+    status: "checked_in",
+    reservation: { arrivalDate: { lte: now } },
+    OR: [{ checkInDate: { lte: now } }, { checkInDate: null }],
+  } satisfies Prisma.ReservationLineWhereInput;
+}
+
 export function roomBookingOverlap(
   locationId: string, arrival: Date, departure: Date, excludeReservationId?: string,
 ): Prisma.ReservationLineWhereInput {
